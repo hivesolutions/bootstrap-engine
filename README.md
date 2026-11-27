@@ -1,0 +1,100 @@
+# [Hive Bootstrap Engine](http://hive.pt)
+
+Shared engine of the bootstrap scripts, it clones and keeps updated the set of git repositories described by a JSON configuration, under Windows, Linux and macOS.
+
+The engine holds no configuration and no credentials, each set of repositories is described by a `bootstrap.json` file that lives in its own (configuration) repository.
+
+## Quick start
+
+Inside the target directory download the engine script and run the repair operation with the address of the configuration repository, which downloads the scripts and the configuration and then clones every one of the repositories:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/hivesolutions/bootstrap-engine/master/lib/bootstrap.py
+python3 bootstrap.py --repair git@github.com:owner/bootstrap.git
+```
+
+Under Windows use `curl.exe` (included since Windows 10) and the `py` launcher:
+
+```bat
+curl.exe -fsSLO https://raw.githubusercontent.com/hivesolutions/bootstrap-engine/master/lib/bootstrap.py
+py -3 bootstrap.py --repair git@github.com:owner/bootstrap.git
+```
+
+From then on run `./update.sh` (or `update.bat` under Windows) to update both the scripts and the repositories.
+
+The bootstrap operation may take a while depending on the current size of the repositories.
+
+## Commands
+
+| Command | Description |
+| --- | --- |
+| `--bootstrap` | Clones the repositories that do not exist yet |
+| `--update` | Updates (pulls) the repositories, cloning the missing ones |
+| `--update-minimal` | Same as `--update` but for the minimal set of repositories |
+| `--download [origin]` | Downloads the latest version of the scripts and of the configuration |
+| `--repair [origin]` | Downloads the scripts and the configuration and re-applies the update with them |
+
+The `bootstrap.sh` and `update.sh` scripts (`bootstrap.bat` and `update.bat` under Windows) run `--download` followed by `--bootstrap` or `--update`. They can be run from any directory and select the Python interpreter by themselves (`python3` or `python`, preferring the `py` launcher under Windows), set the `PYTHON` variable to use a specific one.
+
+In case any of the repositories fails to be cloned or updated the scripts list the ones that failed and exit with an error.
+
+## Configuration
+
+```json
+{
+    "origin": "git@github.com:owner/bootstrap.git",
+    "branch": "master",
+    "services": {
+        "github": {
+            "url": "git@github.com:owner/{name}.git",
+            "repositories": ["first", "second"],
+            "minimal": ["first"]
+        },
+        "gitlab": {
+            "url": "ssh://git@gitlab.example.com:2222/group/{name}.git",
+            "active": false,
+            "repositories": ["third"]
+        }
+    }
+}
+```
+
+| Key | Description |
+| --- | --- |
+| `origin` | The address of the configuration repository, from where `--download` retrieves the `bootstrap.json` file |
+| `branch` | The branch of the configuration repository, `master` by default |
+| `engine` | The address of the engine repository, this repository by default |
+| `services.<name>.url` | The clone address of the repositories, with `{name}` replaced by the name of each repository |
+| `services.<name>.active` | If the repositories of the service are cloned and updated, `true` by default |
+| `services.<name>.repositories` | The names of the repositories of the service |
+| `services.<name>.minimal` | The names of the repositories used by `--update-minimal` |
+
+## Access
+
+No credentials are ever stored, the repositories are cloned and updated by git using the SSH keys of the machine, and the scripts and the configuration are downloaded using the first of the following methods that works:
+
+1. git, using the SSH keys of the machine (no credentials are needed for this public engine)
+2. The `gh` or `glab` CLI, using its own stored login (`gh auth login` or `glab auth login`)
+3. HTTP, using the token in the `GH_TOKEN`/`GITHUB_TOKEN` or `GITLAB_TOKEN` variables (or no token for public repositories)
+
+When all of them fail the error lists the reason for each one of them, eg: a missing SSH key, a CLI that is not installed and no token set.
+
+To prepare a new machine generate an SSH key and register it using the CLIs, eg: `gh ssh-key add ~/.ssh/id_ed25519.pub` and `glab ssh-key add ~/.ssh/id_ed25519.pub`.
+
+## Repair
+
+A directory whose scripts are broken or outdated (eg: an old version that is no longer able to download itself) or whose configuration is broken is repaired by downloading the engine script again and re-applying the configuration:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/hivesolutions/bootstrap-engine/master/lib/bootstrap.py
+python3 bootstrap.py --repair git@github.com:owner/bootstrap.git
+```
+
+The repair downloads the latest version of the scripts and of the configuration (replacing a broken `bootstrap.json`), validating them before writing any of the files, and then re-applies the update using the downloaded version of the script, updating the existing repositories and cloning the missing ones. With a valid configuration in place the origin may be omitted (`python3 bootstrap.py --repair`).
+
+## Development
+
+```bash
+pip install pytest
+pytest
+```

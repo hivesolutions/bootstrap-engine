@@ -1,0 +1,638 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+# Hive Bootstrap Engine
+# Copyright (c) 2008-2026 Hive Solutions Lda.
+#
+# This file is part of Hive Bootstrap Engine.
+#
+# Hive Bootstrap Engine is free software: you can redistribute it and/or modify
+# it under the terms of the Apache License as published by the Apache
+# Foundation, either version 2.0 of the License, or (at your option) any
+# later version.
+#
+# Hive Bootstrap Engine is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# Apache License for more details.
+#
+# You should have received a copy of the Apache License along with
+# Hive Bootstrap Engine. If not, see <http://www.apache.org/licenses/>.
+
+__author__ = "João Magalhães <joamag@hive.pt>"
+""" The author(s) of the module """
+
+__version__ = "1.0.0"
+""" The version of the module """
+
+__revision__ = "$LastChangedRevision$"
+""" The revision number of the module """
+
+__date__ = "$LastChangedDate$"
+""" The last change date of the module """
+
+__copyright__ = "Copyright (c) 2008-2026 Hive Solutions Lda."
+""" The copyright for the module """
+
+__license__ = "Apache License, Version 2.0"
+""" The license for the module """
+
+import os
+import sys
+import json
+import stat
+import shutil
+import tempfile
+import subprocess
+
+import urllib #@UnusedImport
+
+try: import urllib2
+except ImportError: urllib2 = None
+
+try: import urllib.request
+except ImportError: urllib.request = None
+
+PYTHON_3 = sys.version_info[0] >= 3
+""" Global variable that defines if the current python
+interpreter is at least Python 3 compliant, this is used
+to take some of the conversion decision for runtime """
+
+VERBOSE = True
+""" The default verbosity level to be used during the
+execution of the bootstrap commands """
+
+ENGINE_ADDRESS = "https://github.com/hivesolutions/bootstrap-engine.git"
+""" The address of the (public) repository of the engine
+from where the scripts are retrieved, may be overridden
+using the engine value of the configuration """
+
+ENGINE_BRANCH = "master"
+""" The branch of the repository of the engine from
+where the scripts are retrieved """
+
+CONFIG_FILE = "bootstrap.json"
+""" The name of the configuration file, read from the
+current directory, that defines the origin of the configuration
+and the services and repositories to bootstrap and update """
+
+HOSTS = {
+    "github" : dict(
+        cli = "gh api -H \"Accept: application/vnd.github.raw\" \"repos/{project}/contents/{name}?ref={branch}\"",
+        http = "https://raw.githubusercontent.com/{project}/{branch}/{name}",
+        header = "Authorization",
+        value = "token {token}",
+        tokens = ("GH_TOKEN", "GITHUB_TOKEN"),
+        safe = "/"
+    ),
+    "gitlab" : dict(
+        cli = "glab api --hostname {host} \"projects/{project}/repository/files/{name}/raw?ref={branch}\"",
+        http = "https://{host}/api/v4/projects/{project}/repository/files/{name}/raw?ref={branch}",
+        header = "Private-Token",
+        value = "{token}",
+        tokens = ("GITLAB_TOKEN",),
+        safe = ""
+    )
+}
+""" The definition of the (CLI and HTTP) access for each of the
+kinds of git hosts, used to retrieve the files when git is not
+able to, the tokens are the environment variables (the same as
+the ones used by the gh and glab CLIs) that may hold a token """
+
+BOOTSTRAP_COMMANDS = (
+    "git clone --recursive {url} {name}",
+    "cd {name} && git submodule init && git submodule update && git submodule foreach git checkout master"
+)
+""" The list of commands to be used for the bootstrap
+operation for a repository """
+
+UPDATE_COMMANDS = (
+    "cd {name} && git pull && git fetch --prune && git submodule init && git submodule update && git submodule foreach git checkout master && git submodule foreach git pull",
+)
+""" The list of commands to be used for the update
+operation for a repository """
+
+FILES = {
+    "nt" : (
+        "lib/bootstrap.py",
+        "win32/bootstrap.bat",
+        "win32/update.bat"
+    ),
+    "unix" : (
+        ("lib/bootstrap.py", stat.S_IEXEC) ,
+        ("unix/bootstrap.sh", stat.S_IEXEC),
+        ("unix/update.sh", stat.S_IEXEC)
+    )
+}
+""" The map that defines the various sequences of files
+to be used for retrieval under each of the os names """
+
+COMMANDS = ("--bootstrap", "--update", "--update-minimal", "--download", "--repair")
+""" The sequence of commands that are accepted by the
+script, as the first argument of the command line """
+
+USAGE = """Usage: bootstrap.py <command> [origin]
+
+  --bootstrap         clones the repositories that do not exist yet
+  --update            updates the repositories, cloning the missing ones
+  --update-minimal    updates only the minimal set of repositories
+  --download [origin] downloads the latest scripts and configuration
+  --repair [origin]   downloads the scripts and configuration and re-applies
+                      the update with them (creates a new directory as well)"""
+""" The usage message to be printed for the help (or an
+unknown) command of the script """
+
+if PYTHON_3: STRINGS = (str,)
+else: STRINGS = (str, unicode) #@UndefinedVariable
+
+def urlopen(url, *args, **kwargs):
+    headers = kwargs.pop("headers", {})
+    if PYTHON_3: request = urllib.request.Request(url, headers = headers)
+    else: request = urllib2.Request(url, headers = headers)
+    if PYTHON_3: return urllib.request.urlopen(request, *args, **kwargs)
+    else: return urllib2.urlopen(request, *args, **kwargs) #@UndefinedVariable
+
+def quote(*args, **kwargs):
+    if PYTHON_3: return urllib.parse.quote(*args, **kwargs)
+    else: return urllib.quote(*args, **kwargs) #@UndefinedVariable
+
+def load(path = CONFIG_FILE):
+    """
+    Loads the (JSON) configuration from the file in the provided
+    path, by default the configuration file of the current directory.
+
+    :type path: String
+    :param path: The path to the configuration file to be loaded.
+    :rtype: Dictionary
+    :return: The configuration loaded from the file.
+    """
+
+    # in case the configuration file does not exist raises an
+    # error that indicates how to create it (repair operation)
+    if not os.path.exists(path):
+        raise RuntimeError(
+            "Configuration '%s' not found, use '--repair <origin>' to create it" % path
+        )
+
+    # reads the complete contents of the file and then parses
+    # them as the configuration (validating them)
+    file = open(path, "rb")
+    try: data = file.read()
+    finally: file.close()
+    return _parse(data, path)
+
+def _parse(data, name):
+    # parses the data as JSON, raising an error for both invalid
+    # JSON and for JSON that is not an object (configuration), the
+    # BOM (as added by some windows editors) is ignored if present
+    try: config = json.loads(data.decode("utf-8-sig"))
+    except ValueError as exception:
+        raise RuntimeError("Invalid configuration '%s' (%s)" % (name, exception))
+    if not type(config) == dict:
+        raise RuntimeError("Invalid configuration '%s' (not an object)" % name)
+    return config
+
+def bootstrap(config, minimal = False):
+    """
+    "Runs" the bootstrap operation under the current directory,
+    cloning the repositories of the configuration that do not
+    exist yet in the current directory.
+
+    :type config: Dictionary
+    :param config: The configuration with the services and
+    repositories to be used in the operation.
+    :type minimal: bool
+    :param minimal: If the bootstrap operation should use
+    the minimal repositories list for operation.
+    :rtype: List
+    :return: The names of the repositories for which the
+    bootstrap operation failed.
+    """
+
+    # starts the list that is going to hold the names
+    # of the repositories for which the operation failed
+    failures = []
+
+    # iterates over each of the repositories and executes
+    # the commands for the bootstrap operation on each of
+    # them, skipping the ones that already exist
+    for name, url in _repositories(config, minimal = minimal):
+        exists = os.path.exists(name)
+        if exists: continue
+        result = _bootstrap(name, url)
+        if not result: failures.append(name)
+
+    # returns the names of the repositories that failed
+    # so that they can be reported to the end user
+    return failures
+
+def _bootstrap(name, url):
+    # iterates over each of the bootstrap commands
+    # and creates the "final" command value using
+    # the repository values and then executes it, stopping
+    # at the first command that fails
+    for bootstrap_command in BOOTSTRAP_COMMANDS:
+        command = bootstrap_command.format(name = name, url = url)
+        result = execute(command)
+        if not result == 0: return False
+
+    return True
+
+def update(config, minimal = False):
+    """
+    "Runs" the virtual update operation under
+    the current directory for all of the repositories
+    of the provided configuration.
+
+    :type config: Dictionary
+    :param config: The configuration with the services and
+    repositories to be used in the operation.
+    :type minimal: bool
+    :param minimal: If the update operation should use
+    the minimal repositories list for operation.
+    :rtype: List
+    :return: The names of the repositories for which the
+    update operation failed.
+    """
+
+    # starts the list that is going to hold the names
+    # of the repositories for which the operation failed
+    failures = []
+
+    # iterates over each of the repositories
+    # and executes the commands for the update
+    # operation on each of them
+    for name, url in _repositories(config, minimal = minimal):
+        result = _update(name, url)
+        if not result: failures.append(name)
+
+    # returns the names of the repositories that failed
+    # so that they can be reported to the end user
+    return failures
+
+def _update(name, url):
+    # in case the repository does not exist yet it's
+    # bootstrapped (cloned) instead of updated
+    exists = os.path.exists(name)
+    if not exists: return _bootstrap(name, url)
+
+    # iterates over each of the update commands
+    # and creates the "final" command value using
+    # the repository values and then executes it, stopping
+    # at the first command that fails
+    for update_command in UPDATE_COMMANDS:
+        command = update_command.format(name = name, url = url)
+        result = execute(command)
+        if not result == 0: return False
+
+    return True
+
+def _repositories(config, minimal = False):
+    # retrieves the proper repositories list key according
+    # to the value of the minimal flag
+    key = minimal and "minimal" or "repositories"
+
+    # iterates over each of the (active) services of the
+    # configuration to build the sequence of names and
+    # clone URLs of their repositories
+    repositories = []
+    services = config.get("services", {})
+    if not type(services) == dict: raise RuntimeError("Invalid services (not an object)")
+    for service_name, service in services.items():
+        if not service.get("active", True): continue
+        url = service.get("url", None)
+        if not url: raise RuntimeError("No url defined for service '%s'" % service_name)
+        names = service.get(key, ())
+        if not type(names) in (list, tuple):
+            raise RuntimeError("Invalid %s for service '%s' (not a list)" % (key, service_name))
+        for name in names:
+            repositories.append((name, url.format(name = name)))
+
+    return repositories
+
+def execute(command, verbose = VERBOSE):
+    # in case the verbose flag is set prints the command
+    # string then creates a new subprocess with the shell
+    # returning the exit code of the command to the caller,
+    # the output is flushed so that it stays in order
+    if verbose: print(command)
+    sys.stdout.flush()
+    return subprocess.call(command, shell = True)
+
+def download(origin = None, verbose = VERBOSE):
+    """
+    Downloads the latest version of the scripts, from the repository
+    of the engine, and of the configuration, from its origin repository,
+    into the current directory.
+
+    All of the files are retrieved (and validated) before any of them
+    is written, so that a failure never leaves a broken set of files.
+
+    :type origin: String
+    :param origin: The address of the repository of the configuration,
+    if not provided the origin of the current configuration is used.
+    :type verbose: bool
+    :param verbose: If the verbose mode should be used.
+    """
+
+    # loads the current configuration (if any) as it defines both the
+    # origin of the configuration and (optionally) the engine address,
+    # a broken configuration is ignored when an origin is provided as
+    # downloading it again is what repairs the current directory
+    config = dict()
+    if os.path.exists(CONFIG_FILE):
+        try: config = load()
+        except RuntimeError:
+            if not origin: raise
+    if origin: branch = "master"
+    else: origin, branch = config.get("origin", None), config.get("branch", "master")
+    if not origin:
+        raise RuntimeError(
+            "No origin defined for the configuration, use '--download <origin>'"
+        )
+    engine = config.get("engine", ENGINE_ADDRESS)
+
+    # retrieves the normalized version of the
+    # operative system name (normalized to unix)
+    # then uses it to retrieve the list of files, defaulting
+    # the files to tuples with the (file) name and the mode
+    os_name = os.name == "nt" and "nt" or "unix"
+    files = FILES.get(os_name, [])
+    files = [type(_file) in STRINGS and (_file, None) or _file for _file in files]
+
+    # retrieves the contents of the scripts from the engine and of the
+    # configuration from its origin, validating the configuration so
+    # that nothing is written in case any of them fails
+    contents_m = _retrieve(
+        engine, ENGINE_BRANCH, [name for name, _mode in files], verbose = verbose
+    )
+    config_m = _retrieve(origin, branch, [CONFIG_FILE], verbose = verbose)
+    _parse(config_m[CONFIG_FILE], origin)
+
+    # writes each of the files into the current directory,
+    # using only the base name of the files (flat structure)
+    for name, mode in files:
+        if verbose: print("Writing '%s'..." % name)
+        _write(os.path.basename(name), contents_m[name], mode = mode)
+    if verbose: print("Writing '%s'..." % CONFIG_FILE)
+    _write(CONFIG_FILE, config_m[CONFIG_FILE])
+
+def _retrieve(address, branch, names, verbose = VERBOSE):
+    # tries each of the retrieval methods in order, git (eg: over SSH),
+    # the CLI of the host and the HTTP access (optional token), returning
+    # the contents from the first of them to succeed
+    errors = []
+    methods = (
+        ("git", _retrieve_git),
+        ("cli", _retrieve_cli),
+        ("http", _retrieve_http)
+    )
+    for label, method in methods:
+        try: return method(address, branch, names, verbose = verbose)
+        except Exception as exception: errors.append("  %s: %s" % (label, exception))
+
+    # raises an error with the reason for the failure of
+    # each of the retrieval methods, so that the end user
+    # knows what to fix in the current machine
+    raise RuntimeError(
+        "Unable to retrieve files from '%s'\n%s" % (address, "\n".join(errors))
+    )
+
+def _retrieve_git(address, branch, names, verbose = VERBOSE):
+    # clones (shallow) the repository into a temporary directory and
+    # reads the contents of each of the files, the temporary directory
+    # is always removed at the end of the retrieval
+    if verbose: print("Retrieving files from '%s' using git..." % address)
+    path = tempfile.mkdtemp()
+    try:
+        _capture(
+            "git clone --quiet --depth 1 --branch \"%s\" \"%s\" \"%s\"" %\
+            (branch, address, path)
+        )
+        contents_m = dict()
+        for name in names:
+            file = open(os.path.join(path, name), "rb")
+            try: contents_m[name] = file.read()
+            finally: file.close()
+        return contents_m
+    finally:
+        _remove(path)
+
+def _retrieve_cli(address, branch, names, verbose = VERBOSE):
+    # uses the CLI of the host (eg: gh, glab) with its own stored
+    # login to retrieve the contents of each of the files
+    kind, host, project = _host(address)
+    if not kind: raise RuntimeError("No CLI known for '%s'" % address)
+    definition = HOSTS[kind]
+    if verbose: print("Retrieving files from '%s' using %s..." % (address, kind))
+    contents_m = dict()
+    for name in names:
+        values = _values(definition, host, project, branch, name)
+        contents_m[name] = _capture(definition["cli"].format(**values))
+    return contents_m
+
+def _retrieve_http(address, branch, names, verbose = VERBOSE):
+    # uses the HTTP access of the host, authenticated with the token
+    # from the environment (if any) as no token is stored in here
+    kind, host, project = _host(address)
+    if not kind: raise RuntimeError("No HTTP access known for '%s'" % address)
+    definition = HOSTS[kind]
+    token = _token(definition)
+    if token: headers = { definition["header"] : definition["value"].format(token = token) }
+    else: headers = {}
+
+    # opens the remote location retrieving the data for each
+    # of the files, a failure without a token is reported with
+    # the variables that may be used to set one
+    if verbose: print("Retrieving files from '%s' using HTTP..." % address)
+    contents_m = dict()
+    for name in names:
+        values = _values(definition, host, project, branch, name)
+        url = definition["http"].format(**values)
+        try: remote = urlopen(url, headers = headers, timeout = 30)
+        except Exception as exception:
+            if token: raise
+            raise RuntimeError(
+                "%s (no token set in %s)" % (exception, " or ".join(definition["tokens"]))
+            )
+        try: contents_m[name] = remote.read()
+        finally: remote.close()
+    return contents_m
+
+def _host(address):
+    # splits the address into the host and the project, supporting
+    # both the URL (eg: ssh://git@host:port/path.git) and the SCP
+    # like (eg: git@host:path.git) notations of git addresses
+    if "://" in address:
+        rest = address.split("://", 1)[1]
+        authority, _separator, path = rest.partition("/")
+        host = authority.rpartition("@")[2].partition(":")[0]
+    else:
+        authority, _separator, path = address.partition(":")
+        host = authority.rpartition("@")[2]
+
+    # normalizes the project removing both the extra slashes
+    # and the git extension (as used by the APIs)
+    project = path.strip("/")
+    if project.endswith(".git"): project = project[:-4]
+
+    # determines the kind of the host from its name, an unknown
+    # kind means that only the git retrieval is possible
+    if host == "github.com": kind = "github"
+    elif "gitlab" in host: kind = "gitlab"
+    else: kind = None
+
+    return kind, host, project
+
+def _values(definition, host, project, branch, name):
+    # builds the (quoted) values to be used in the commands and
+    # addresses of the host, the safe characters of the host
+    # define if the slashes are kept (eg: github paths)
+    safe = definition["safe"]
+    return dict(
+        host = host,
+        project = quote(project, safe),
+        branch = quote(branch, ""),
+        name = quote(name, safe)
+    )
+
+def _token(definition):
+    # returns the first of the token environment variables
+    # of the host that is set (and not empty), if any
+    for name in definition["tokens"]:
+        token = os.environ.get(name, None)
+        if token: return token
+    return None
+
+def _capture(command):
+    # runs the command under a shell capturing its output, in case
+    # it fails the first line of the error output is used as the
+    # message of the raised error
+    process = subprocess.Popen(
+        command,
+        stdout = subprocess.PIPE,
+        stderr = subprocess.PIPE,
+        shell = True
+    )
+    stdout, stderr = process.communicate()
+    if process.returncode == 0: return stdout
+    lines = stderr.decode("utf-8", "replace").strip().splitlines()
+    raise RuntimeError(lines and lines[0] or "Command exited with %d" % process.returncode)
+
+def _remove(path):
+    # removes the directory tree clearing the read only flag of the
+    # files that fail the removal (eg: git objects under windows), any
+    # error is ignored as the removal is just a cleanup operation
+    def on_error(function, _path, *args):
+        os.chmod(_path, stat.S_IWRITE)
+        function(_path)
+
+    try:
+        if sys.version_info >= (3, 12): shutil.rmtree(path, onexc = on_error)
+        else: shutil.rmtree(path, onerror = on_error)
+    except Exception:
+        pass
+
+def _write(path, contents, mode = None):
+    # reads the current contents of the file (if any) so that a file
+    # with the same contents is not written again, as rewriting a
+    # running script (eg: update.bat) may break its execution
+    current = None
+    if os.path.exists(path):
+        file = open(path, "rb")
+        try: current = file.read()
+        finally: file.close()
+
+    # writes the contents into a temporary file that then replaces the
+    # target one, so that a running shell script keeps reading the
+    # previous version of the file (atomic replacement)
+    if not current == contents:
+        temp = path + ".tmp"
+        file = open(temp, "wb")
+        try: file.write(contents)
+        finally: file.close()
+        if hasattr(os, "replace"): os.replace(temp, path)
+        else:
+            if os.name == "nt" and os.path.exists(path): os.remove(path)
+            os.rename(temp, path)
+
+    # in case the mode value is not set nothing more
+    # to be done, returns immediately
+    if not mode: return
+
+    # retrieves the current state from the file and
+    # uses it to retrieve its current mode and or it
+    # with the requested mode value and set it
+    _stat = os.stat(path)
+    _mode = _stat.st_mode
+    os.chmod(path, _mode | mode)
+
+def repair(origin = None, verbose = VERBOSE):
+    """
+    Repairs the current directory by downloading a fresh copy of
+    the scripts and of the configuration and re-applying the update
+    operation with them, useful when the current scripts are broken
+    or outdated and to create a new directory from scratch.
+
+    The update is re-applied in a new process so that the newly
+    downloaded version of the script is the one being used.
+
+    :type origin: String
+    :param origin: The address of the repository of the configuration,
+    if not provided the origin of the current configuration is used.
+    :type verbose: bool
+    :param verbose: If the verbose mode should be used.
+    :rtype: int
+    :return: The exit code of the re-applied update operation.
+    """
+
+    # downloads the latest version of the scripts and of the
+    # configuration, raising an error in case it fails
+    download(origin = origin, verbose = verbose)
+
+    # re-applies the update operation using the downloaded
+    # version of the script under the current interpreter
+    command = [sys.executable or "python", "bootstrap.py", "--update"]
+    if verbose: print(" ".join(command))
+    sys.stdout.flush()
+    return subprocess.call(command)
+
+def main():
+    # in case no command is provided prints the usage message
+    # and returns immediately (nothing to be done)
+    if len(sys.argv) < 2:
+        print(USAGE)
+        return 0
+
+    # retrieves the command and the (optional) origin argument
+    # and verifies that the command is a known one
+    command = sys.argv[1]
+    origin = len(sys.argv) > 2 and sys.argv[2] or None
+    if not command in COMMANDS:
+        print(USAGE)
+        if command in ("-h", "--help"): return 0
+        return 1
+
+    failures = []
+    try:
+        if command == "--bootstrap": failures = bootstrap(load())
+        if command == "--update": failures = update(load())
+        if command == "--update-minimal": failures = update(load(), minimal = True)
+        if command == "--download": download(origin = origin)
+        if command == "--repair": return repair(origin = origin)
+    except RuntimeError as exception:
+        print(str(exception))
+        return 1
+
+    # in case there are no failures returns immediately
+    # with success, otherwise prints the names of the
+    # repositories that failed and returns with an error
+    if not failures: return 0
+    print("Failed for %d repositories (%s)" % (len(failures), ", ".join(failures)))
+    return 1
+
+if __name__ == "__main__":
+    result = main()
+    sys.exit(result)
+else:
+    __path__ = []

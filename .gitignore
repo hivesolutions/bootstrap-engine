@@ -1,0 +1,9 @@
+*.pyc
+
+.DS_Store
+
+/.vscode/settings.json
+
+/.venv
+/.pytest_cache
+/.coverage
