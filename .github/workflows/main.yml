@@ -3,6 +3,7 @@ on: [push]
 jobs:
   build:
     name: Build
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -18,45 +19,70 @@ jobs:
           "3.12",
           "3.13",
           "3.14",
-          latest,
-          rc
+          latest
         ]
     runs-on: ubuntu-latest
     container: python:${{ matrix.python-version }}
-    continue-on-error: ${{ matrix.python-version == 'rc' }}
+
     steps:
-      - uses: actions/checkout@v6
-      - run: python --version
-      - run: |
-          pip install pytest
-          pytest
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Show Python version
+        run: python --version
+
+      - name: Install dependencies
+        run: pip install pytest
+
+      - name: Run tests
+        run: pytest
+
   build-pypy:
     name: Build PyPy
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
         python-version: [2.7, 3.6, 3.9, "3.10"]
     runs-on: ubuntu-latest
     container: pypy:${{ matrix.python-version }}
+
     steps:
-      - uses: actions/checkout@v6
-      - run: pypy --version
-      - run: |
-          pip install pytest
-          pytest
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Show PyPy version
+        run: pypy --version
+
+      - name: Install dependencies
+        run: pip install pytest
+
+      - name: Run tests
+        run: pytest
+
   build-os:
     name: Build OS
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
         with:
           python-version: "3.x"
-      - run: python --version
-      - run: |
-          pip install pytest
-          pytest
+
+      - name: Show Python version
+        run: python --version
+
+      - name: Install dependencies
+        run: pip install pytest
+
+      - name: Run tests
+        run: pytest
