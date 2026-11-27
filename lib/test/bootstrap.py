@@ -19,6 +19,8 @@
 # You should have received a copy of the Apache License along with
 # Hive Bootstrap Engine. If not, see <http://www.apache.org/licenses/>.
 
+from __future__ import absolute_import
+
 __author__ = "João Magalhães <joamag@hive.pt>"
 """ The author(s) of the module """
 
@@ -463,14 +465,14 @@ class BootstrapTest(unittest.TestCase):
         _write("bootstrap.json", json.dumps(dict(origin = origin, engine = engine)).encode("utf-8"))
 
         with mock.patch.object(bootstrap.os, "name", "nt"),\
-            mock.patch.object(bootstrap.os, "chmod") as chmod:
+            mock.patch.object(bootstrap, "_write", wraps = bootstrap._write) as write:
             bootstrap.download(verbose = False)
 
         self.assertEqual(sorted(os.listdir(".")), [
             "bootstrap.bat", "bootstrap.json", "bootstrap.py", "update.bat"
         ])
         self.assertEqual(_read("update.bat"), _read(os.path.join(ROOT, "win32", "update.bat")))
-        chmod.assert_not_called()
+        self.assertEqual([call[1].get("mode", None) for call in write.call_args_list], [None] * 4)
 
     def test_retrieve(self):
         if mock == None: self.skipTest("Skipping test: mock unavailable")

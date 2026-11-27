@@ -4,6 +4,7 @@ jobs:
   build:
     name: Build
     strategy:
+      fail-fast: false
       matrix:
         python-version: [
           2.7,
@@ -22,6 +23,7 @@ jobs:
         ]
     runs-on: ubuntu-latest
     container: python:${{ matrix.python-version }}
+    continue-on-error: ${{ matrix.python-version == 'rc' }}
     steps:
       - uses: actions/checkout@v6
       - run: python --version
@@ -31,6 +33,7 @@ jobs:
   build-pypy:
     name: Build PyPy
     strategy:
+      fail-fast: false
       matrix:
         python-version: [2.7, 3.6, 3.9, "3.10"]
     runs-on: ubuntu-latest
