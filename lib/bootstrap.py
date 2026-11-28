@@ -124,10 +124,14 @@ BOOTSTRAP_COMMANDS = (
 operation for a repository """
 
 UPDATE_COMMANDS = (
-    "cd {name} && git pull && git fetch --prune && git submodule init && git submodule update && git submodule foreach git checkout master && git submodule foreach git pull",
+    "cd {name} && git -c rebase.autoStash=true -c merge.autoStash=true pull && git fetch --prune && git submodule init && git submodule update && git submodule foreach git checkout master && git submodule foreach git -c rebase.autoStash=true -c merge.autoStash=true pull",
 )
 """ The list of commands to be used for the update
-operation for a repository """
+operation for a repository, the uncommitted changes are
+stashed during the pull and applied back afterwards (so that
+they never block the update), with conflicts they are kept in
+the stash, the options are set as configuration values as older
+versions of git ignore the unknown ones (no merge autostash) """
 
 FILES = {
     "nt" : (
@@ -333,23 +337,32 @@ def _gone(name, output = None):
     result = _git(name, "ls-remote", "--exit-code", remote, reference, code = True)
     if not result == 2: return False
 
-    # a repository with changes (to tracked files) is never switched,
-    # as the changes would otherwise follow it to the other branch
+    # the changes of the repository (to tracked files) are stashed, with a
+    # message that names the gone branch, so that they do not follow it to
+    # the default branch while staying available (eg: git stash list), a
+    # repository that can not be stashed (eg: unresolved conflicts) is not
+    # switched as only the user can resolve it
+    branch = reference.split("/", 2)[-1]
     changes = _git(name, "status", "--porcelain", "--untracked-files=no")
-    if changes == None or changes.strip():
+    if changes == None: return False
+    stashed = bool(changes.strip())
+    message = "bootstrap: changes of %s (gone from the remote)" % branch
+    if stashed and not _git(name, "stash", "push", "--quiet", "--message", message, code = True) == 0:
         _report(
-            "Branch of '%s' is gone from the remote, not switching (uncommitted changes)" % name,
+            "Branch '%s' of '%s' is gone from the remote, not switching (unable to stash the changes)" %\
+            (branch, name),
             output = output
         )
         return False
 
     # switches the repository to the default branch of the remote, keeping
     # the gone branch and never overwriting local files (eg: ignored by the
-    # gone branch but tracked by the default one), which git can not restore
-    branch = reference.split("/", 2)[-1]
+    # gone branch but tracked by the default one), which git can not restore,
+    # a switch that fails applies the stashed changes back (as they were)
     default = _default(name, remote)
     result = _git(name, "checkout", "--quiet", "--no-overwrite-ignore", default, code = True)
     if not result == 0:
+        if stashed: _git(name, "stash", "pop", "--quiet", code = True)
         _report(
             "Branch '%s' of '%s' is gone from the remote, not switching to '%s' (local files would be overwritten)" %\
             (branch, name, default),
@@ -357,8 +370,8 @@ def _gone(name, output = None):
         )
         return False
     _report(
-        "Branch '%s' of '%s' is gone from the remote, switching to '%s' (the branch is kept)" %\
-        (branch, name, default),
+        "Branch '%s' of '%s' is gone from the remote, switching to '%s' (the branch is kept%s)" %\
+        (branch, name, default, stashed and ", the changes are stashed" or ""),
         output = output
     )
     return True
