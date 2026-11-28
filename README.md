@@ -38,6 +38,17 @@ The `bootstrap.sh` and `update.sh` scripts (`bootstrap.bat` and `update.bat` und
 
 In case any of the repositories fails to be cloned or updated the scripts list the ones that failed and exit with an error.
 
+The repositories are cloned and updated 8 at a time (in parallel), with the output of each one of them printed at once when it finishes, and each host is probed once (`git ls-remote`) before them so that a prompt (eg: an unknown SSH host key) is answered only once. Set the `BOOTSTRAP_JOBS` variable (or the `jobs` value of the configuration) to change the number of repositories at a time, eg: `BOOTSTRAP_JOBS=1 ./update.sh` runs them one at a time, as needed for SSH keys that ask for a passphrase without an SSH agent.
+
+## Fixes
+
+The update fixes the common problems that would otherwise make a repository fail (or block the whole update):
+
+* An origin that points to the repository using another address (eg: cloned using HTTPS, with a credential helper that is now broken) is changed to the address of the configuration (SSH), an origin that points to another repository (eg: a fork) is left as it is
+* A branch that is gone from the remote (eg: deleted when its pull request was merged) is switched to the default branch of the remote and updated, as long as there are no uncommitted changes, the gone branch is kept
+* An empty directory is cloned into, while a directory that is not a git repository is reported and no command is run inside of it (git never looks above the current directory)
+* git never prompts for credentials (`GIT_TERMINAL_PROMPT=0`), so a missing credential fails the repository instead of blocking the update
+
 ## Configuration
 
 ```json
@@ -64,10 +75,13 @@ In case any of the repositories fails to be cloned or updated the scripts list t
 | `origin` | The address of the configuration repository, from where `--download` retrieves the `bootstrap.json` file |
 | `branch` | The branch of the configuration repository, `master` by default |
 | `engine` | The address of the engine repository, this repository by default |
+| `jobs` | The number of repositories cloned or updated at a time, `8` by default (at most `32`), the `BOOTSTRAP_JOBS` variable takes precedence |
 | `services.<name>.url` | The clone address of the repositories, with `{name}` replaced by the name of each repository |
 | `services.<name>.active` | If the repositories of the service are cloned and updated, `true` by default |
 | `services.<name>.repositories` | The names of the repositories of the service |
 | `services.<name>.minimal` | The names of the repositories used by `--update-minimal` |
+
+As the names and the clone addresses of the repositories are used in shell commands they may only contain letters, digits and the `.`, `_` and `-` characters (plus `@`, `:`, `/`, `~` and `+` for the addresses), a repository listed more than once (eg: under two services, with names compared case insensitively) is handled only once.
 
 ## Access
 
