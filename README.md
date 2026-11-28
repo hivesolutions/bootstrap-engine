@@ -45,7 +45,8 @@ The repositories are cloned and updated 8 at a time (in parallel), with the outp
 The update fixes the common problems that would otherwise make a repository fail (or block the whole update):
 
 * An origin that points to the repository using another address (eg: cloned using HTTPS, with a credential helper that is now broken) is changed to the address of the configuration (SSH), an origin that points to another repository (eg: a fork) is left as it is
-* A branch that is gone from the remote (eg: deleted when its pull request was merged) is switched to the default branch of the remote and updated, as long as there are no uncommitted changes, the gone branch is kept
+* Uncommitted changes never block the update (eg: a pull with rebase), they are stashed during the pull and applied back afterwards, staying in the stash in case they conflict with the pulled changes
+* A branch that is gone from the remote (eg: deleted when its pull request was merged) is switched to the default branch of the remote and updated, its uncommitted changes are stashed first (`git stash list`) and the gone branch is kept, a repository with unresolved conflicts is never switched
 * An empty directory is cloned into, while a directory that is not a git repository is reported and no command is run inside of it (git never looks above the current directory)
 * git never prompts for credentials (`GIT_TERMINAL_PROMPT=0`), so a missing credential fails the repository instead of blocking the update
 
