@@ -45,6 +45,7 @@ The repositories are cloned and updated 8 at a time (in parallel), with the outp
 The update fixes the common problems that would otherwise make a repository fail (or block the whole update):
 
 * An origin that points to the repository using another address (eg: cloned using HTTPS, with a credential helper that is now broken, or using an old name of the host of the same service, as `bitbucket.org` now moved into `ssh.bitbucket.org`) is changed to the address of the configuration (SSH), an origin that points to another repository (eg: a fork) is left as it is
+* The SSH addresses of a host whose SSH access moved (eg: `bitbucket.org` into `ssh.bitbucket.org`) are migrated, both for the new clones and for the origins of the existing ones, even before the configuration is updated
 * Uncommitted changes never block the update (eg: a pull with rebase), they are stashed during the pull and applied back afterwards, staying in the stash in case they conflict with the pulled changes
 * A branch that is gone from the remote (eg: deleted when its pull request was merged) is switched to the default branch of the remote and updated, its uncommitted changes are stashed first (`git stash list`) and applied back (staged ones staged) when the switch fails, the gone branch is kept and a repository with unresolved conflicts is never switched
 * An empty directory is cloned into, while a directory that is not a git repository is reported and no command is run inside of it (git never looks above the current directory)

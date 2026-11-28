@@ -1213,6 +1213,18 @@ class BootstrapTest(unittest.TestCase):
             "ssh://git@gitlab.example.com:2222/~group/a.git"
         )
 
+    def test_url_migrate(self):
+        # the SSH addresses of a host whose SSH access moved (eg: bitbucket)
+        # are migrated into its new name, even with the old configuration
+        self.assertEqual(
+            bootstrap._url("bitbucket", "git@bitbucket.org:hivesolutions/{name}.git", "websites"),
+            "git@ssh.bitbucket.org:hivesolutions/websites.git"
+        )
+        self.assertEqual(
+            bootstrap._url("bitbucket", "git@ssh.bitbucket.org:hivesolutions/{name}.git", "websites"),
+            "git@ssh.bitbucket.org:hivesolutions/websites.git"
+        )
+
     def test_url_invalid(self):
         # as the names and the URLs are used in shell commands the ones with
         # shell special characters (eg: command substitution), that git takes
@@ -1237,6 +1249,37 @@ class BootstrapTest(unittest.TestCase):
             "file:///nonexistent/{name}\n"
         ):
             self.assertRaises(RuntimeError, bootstrap._url, "github", url, "hello")
+
+    def test_migrate(self):
+        # only the SSH addresses (both notations) of the moved hosts change,
+        # whatever the case of the host, while every other address is kept
+        for url, expected in (
+            ("git@bitbucket.org:group/a.git", "git@ssh.bitbucket.org:group/a.git"),
+            ("git@BitBucket.org:group/a.git", "git@ssh.bitbucket.org:group/a.git"),
+            ("ssh://git@bitbucket.org/group/a.git", "ssh://git@ssh.bitbucket.org/group/a.git"),
+            ("ssh://git@bitbucket.org:22/group/a.git", "ssh://git@ssh.bitbucket.org:22/group/a.git"),
+            ("https://bitbucket.org/group/a.git", "https://bitbucket.org/group/a.git"),
+            ("git@ssh.bitbucket.org:group/a.git", "git@ssh.bitbucket.org:group/a.git"),
+            ("git@github.com:owner/bitbucket.org.git", "git@github.com:owner/bitbucket.org.git"),
+            ("file:///srv/bitbucket.org/a", "file:///srv/bitbucket.org/a")
+        ):
+            self.assertEqual(bootstrap._migrate(url), expected, url)
+
+    def test_migrate_origin(self):
+        # an existing clone of a moved host has its origin migrated by the
+        # update, as the migrated address is the one of the configuration
+        url = self._remotes(["websites"])
+        bootstrap.bootstrap(dict(services = dict(local = dict(url = url, repositories = ["websites"]))))
+        _git("websites", "remote", "set-url", "origin", "git@bitbucket.org:hivesolutions/websites.git")
+        config = dict(services = dict(bitbucket = dict(
+            url = "git@bitbucket.org:hivesolutions/{name}.git", repositories = ["websites"]
+        )))
+
+        name, address = bootstrap._repositories(config)[0]
+        output = []
+        self.assertEqual(bootstrap._fix(name, address, output = output), True)
+        self.assertEqual(output, ["git -C websites remote set-url origin git@ssh.bitbucket.org:hivesolutions/websites.git"])
+        self.assertEqual(self._origin("websites"), "git@ssh.bitbucket.org:hivesolutions/websites.git")
 
     def test_execute(self):
         # the exit code of the command is returned so that the

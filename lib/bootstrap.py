@@ -104,6 +104,14 @@ IDENTIFIED = dict()
 for the current directory), as a repository may have an identity of
 its own, each one verified only once by the first command that runs """
 
+MIGRATIONS = {
+    "bitbucket.org" : "ssh.bitbucket.org"
+}
+""" The git hosts whose SSH access moved into another name of the host
+(eg: bitbucket moved it into ssh.bitbucket.org), applied to the SSH
+addresses of the configuration so that both the new clones and the origins
+of the existing ones move, even before the configuration is updated """
+
 ALIASES = {
     "ssh.bitbucket.org" : "bitbucket.org",
     "altssh.bitbucket.org" : "bitbucket.org",
@@ -650,9 +658,20 @@ def _url(service_name, url, name):
     try: url = url.format(name = name)
     except (KeyError, IndexError, ValueError):
         raise RuntimeError("Invalid url '%s' for service '%s'" % (url, service_name))
+    url = _migrate(url)
     if not URL_REGEX.match(url) or url.startswith("-"):
         raise RuntimeError("Invalid url '%s' for service '%s'" % (url, service_name))
     return url
+
+def _migrate(url):
+    # moves an SSH address (both the URL and the SCP like notations) of a
+    # host whose SSH access moved into its new name (eg: bitbucket.org into
+    # ssh.bitbucket.org), the other addresses (eg: HTTPS) are kept as they are
+    host = _host(url)[1]
+    target = MIGRATIONS.get(host.lower(), None)
+    if not target: return url
+    if "://" in url and not url.startswith("ssh://"): return url
+    return url.replace(host, target, 1)
 
 def execute(command, verbose = VERBOSE, output = None, path = None):
     # in case no output list is provided prints the command string
