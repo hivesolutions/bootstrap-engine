@@ -707,6 +707,25 @@ class BootstrapTest(unittest.TestCase):
         _git("hello", "remote", "remove", "origin")
         self.assertEqual(bootstrap._fix("hello", "git@github.com:owner/hello.git", output = []), True)
 
+    def test_fix_alias(self):
+        # an origin on an old name of the host of the same service (eg: the
+        # move of the SSH access of bitbucket into ssh.bitbucket.org) is fixed
+        # into the configured address, keeping the same repository
+        url = self._remotes(["hello"])
+        bootstrap.bootstrap(dict(services = dict(local = dict(url = url, repositories = ["hello"]))))
+        _git("hello", "remote", "set-url", "origin", "git@bitbucket.org:hivesolutions/hello.git")
+
+        output = []
+        address = "git@ssh.bitbucket.org:hivesolutions/hello.git"
+        self.assertEqual(bootstrap._fix("hello", address, output = output), True)
+        self.assertEqual(output, ["git -C hello remote set-url origin " + address])
+        self.assertEqual(self._origin("hello"), address)
+
+        # another repository of the same service is not the same repository
+        _git("hello", "remote", "set-url", "origin", "git@bitbucket.org:hivesolutions/other.git")
+        self.assertEqual(bootstrap._fix("hello", address, output = []), True)
+        self.assertEqual(self._origin("hello"), "git@bitbucket.org:hivesolutions/other.git")
+
     def test_same(self):
         self.assertEqual(bootstrap._same(
             "https://github.com/owner/hello.git", "git@github.com:owner/hello.git"
@@ -724,6 +743,21 @@ class BootstrapTest(unittest.TestCase):
             "https://gitlab.example.com/owner/hello.git", "git@github.com:owner/hello.git"
         ), False)
         self.assertEqual(bootstrap._same("", "git@github.com:owner/hello.git"), False)
+
+        # the alternative names of the hosts of a service (eg: the SSH ones)
+        # refer to the same repositories, while other hosts never do
+        self.assertEqual(bootstrap._same(
+            "git@bitbucket.org:hivesolutions/hive-neo.git", "git@ssh.bitbucket.org:hivesolutions/hive-neo.git"
+        ), True)
+        self.assertEqual(bootstrap._same(
+            "ssh://git@altssh.bitbucket.org:443/hivesolutions/hive-neo.git", "git@ssh.bitbucket.org:hivesolutions/hive-neo.git"
+        ), True)
+        self.assertEqual(bootstrap._same(
+            "ssh://git@ssh.github.com:443/Owner/Hello.git", "git@github.com:owner/hello.git"
+        ), True)
+        self.assertEqual(bootstrap._same(
+            "git@bitbucket.org:owner/hello.git", "git@ssh.github.com:owner/hello.git"
+        ), False)
 
         # the projects of a plain git server (that may be case sensitive)
         # are compared with their case, the host is never case sensitive
@@ -748,6 +782,13 @@ class BootstrapTest(unittest.TestCase):
         failures = bootstrap.update(config)
         self.assertEqual(failures, [])
         self.assertEqual([name for name, _url in bootstrap._repositories(config)], ["first", "second"])
+
+    def test_canonical(self):
+        self.assertEqual(bootstrap._canonical("ssh.bitbucket.org"), "bitbucket.org")
+        self.assertEqual(bootstrap._canonical("AltSSH.Bitbucket.org"), "bitbucket.org")
+        self.assertEqual(bootstrap._canonical("ssh.github.com"), "github.com")
+        self.assertEqual(bootstrap._canonical("GitHub.com"), "github.com")
+        self.assertEqual(bootstrap._canonical("gitlab.example.com"), "gitlab.example.com")
 
     def test_run(self):
         # with a single job the repositories run in order and without any
@@ -1537,6 +1578,14 @@ class BootstrapTest(unittest.TestCase):
         self.assertEqual(
             bootstrap._host("git@GitLab.example.com:group/bootstrap.git"),
             ("gitlab", "GitLab.example.com", "group/bootstrap")
+        )
+        self.assertEqual(
+            bootstrap._host("ssh://git@ssh.github.com:443/owner/bootstrap.git"),
+            ("github", "ssh.github.com", "owner/bootstrap")
+        )
+        self.assertEqual(
+            bootstrap._host("git@ssh.bitbucket.org:owner/bootstrap.git"),
+            (None, "ssh.bitbucket.org", "owner/bootstrap")
         )
         self.assertEqual(
             bootstrap._host("git@bitbucket.org:owner/bootstrap.git"),
