@@ -34,6 +34,7 @@ import os
 import sys
 import json
 import stat
+import time
 import tempfile
 import unittest
 import threading
@@ -130,6 +131,7 @@ class BootstrapTest(unittest.TestCase):
         os.mkdir("existing")
 
         config = dict(
+            jobs = 1,
             services = dict(
                 github = dict(
                     url = "git@github.com:owner/{name}.git",
@@ -159,6 +161,7 @@ class BootstrapTest(unittest.TestCase):
         # the failure of the clone of a repository stops its sequence
         # of commands but not the bootstrap of the other repositories
         config = dict(
+            jobs = 1,
             services = dict(
                 github = dict(
                     url = "git@github.com:owner/{name}.git",
@@ -167,7 +170,7 @@ class BootstrapTest(unittest.TestCase):
             )
         )
 
-        execute = lambda command: "broken" in command and 128 or 0
+        execute = lambda command, **kwargs: "broken" in command and 128 or 0
         with mock.patch.object(bootstrap, "execute", side_effect = execute) as _execute:
             failures = bootstrap.bootstrap(config)
 
@@ -181,6 +184,7 @@ class BootstrapTest(unittest.TestCase):
         if mock == None: self.skipTest("Skipping test: mock unavailable")
 
         config = dict(
+            jobs = 1,
             services = dict(
                 github = dict(
                     url = "git@github.com:owner/{name}.git",
@@ -217,6 +221,29 @@ class BootstrapTest(unittest.TestCase):
         self.assertEqual(failures, [])
         self.assertEqual(_read(os.path.join("hello", "README.md")), b"hello")
 
+    def test_bootstrap_parallel(self):
+        # clones several local repositories at the same time (in parallel),
+        # which must leave them as the sequential execution does
+        names = ["first", "second", "third", "fourth"]
+        url = self._remotes(names)
+        config = dict(jobs = 4, services = dict(local = dict(url = url, repositories = names)))
+
+        failures = bootstrap.bootstrap(config)
+        self.assertEqual(failures, [])
+        for name in names:
+            self.assertEqual(_read(os.path.join(name, "README.md")), name.encode("utf-8"))
+
+    def test_bootstrap_crafted(self):
+        # a crafted repository name (eg: from a compromised configuration)
+        # is refused before any of the commands is executed, so the shell
+        # command embedded in it is never run
+        config = dict(services = dict(github = dict(
+            url = "git@github.com:owner/{name}.git",
+            repositories = ["hello", "x; touch pwned"]
+        )))
+        self.assertRaises(RuntimeError, bootstrap.bootstrap, config)
+        self.assertEqual(os.listdir("."), [])
+
     def test_update(self):
         if mock == None: self.skipTest("Skipping test: mock unavailable")
 
@@ -225,6 +252,7 @@ class BootstrapTest(unittest.TestCase):
         os.mkdir("existing")
 
         config = dict(
+            jobs = 1,
             services = dict(
                 github = dict(
                     url = "git@github.com:owner/{name}.git",
@@ -252,6 +280,7 @@ class BootstrapTest(unittest.TestCase):
         os.mkdir("existing")
 
         config = dict(
+            jobs = 1,
             services = dict(
                 github = dict(
                     url = "git@github.com:owner/{name}.git",
@@ -260,7 +289,7 @@ class BootstrapTest(unittest.TestCase):
             )
         )
 
-        execute = lambda command: (command.startswith("cd existing") or\
+        execute = lambda command, **kwargs: (command.startswith("cd existing") or\
             "missing" in command) and 1 or 0
         with mock.patch.object(bootstrap, "execute", side_effect = execute):
             failures = bootstrap.update(config)
@@ -289,6 +318,214 @@ class BootstrapTest(unittest.TestCase):
         failures = bootstrap.update(config)
         self.assertEqual(failures, [])
         self.assertEqual(_read(os.path.join("hello", "CHANGES.md")), b"changes")
+
+    def test_update_parallel(self):
+        # updates several local repositories at the same time, each of them
+        # with a new commit that must be pulled by the parallel update
+        names = ["first", "second", "third", "fourth"]
+        url = self._remotes(names)
+        config = dict(jobs = 4, services = dict(local = dict(url = url, repositories = names)))
+
+        failures = bootstrap.update(config)
+        self.assertEqual(failures, [])
+
+        for name in names:
+            _commit(os.path.join(self.path, "remotes", name), { "CHANGES.md" : name.encode("utf-8") })
+        failures = bootstrap.update(config)
+        self.assertEqual(failures, [])
+        for name in names:
+            self.assertEqual(_read(os.path.join(name, "CHANGES.md")), name.encode("utf-8"))
+
+    def test_update_parallel_failure(self):
+        # a repository that fails while running in parallel is reported and
+        # the other ones (running at the same time) are still updated
+        names = ["first", "second", "third"]
+        url = self._remotes(names)
+        config = dict(jobs = 4, services = dict(local = dict(
+            url = url, repositories = ["first", "missing", "second", "third"]
+        )))
+
+        failures = bootstrap.update(config)
+        self.assertEqual(failures, ["missing"])
+        for name in names:
+            self.assertEqual(os.path.exists(os.path.join(name, "README.md")), True)
+
+    def test_update_parallel_duplicate(self):
+        # a repository listed twice (eg: under two services) must not be
+        # cloned twice at the same time into the same directory, which
+        # fails one of the clones, it's processed only once (as the first)
+        names = ["first", "second", "third"]
+        url = self._remotes(names)
+        config = dict(jobs = 4, services = dict(
+            local = dict(url = url, repositories = ["first", "second", "third"]),
+            mirror = dict(url = url, repositories = ["second", "third"])
+        ))
+
+        for _index in range(3):
+            failures = bootstrap.update(config)
+            self.assertEqual(failures, [])
+        self.assertEqual(len(bootstrap._repositories(config)), 3)
+
+    def test_run(self):
+        # with a single job the repositories run in order and without any
+        # capture of the output, the failures keep the configuration order
+        calls = []
+        def method(name, url, output = None):
+            calls.append((name, output))
+            return not name == "broken"
+
+        failures = bootstrap._run(method, [
+            ("first", "git@github.com:owner/first.git"),
+            ("broken", "git@github.com:owner/broken.git"),
+            ("last", "git@github.com:owner/last.git")
+        ], jobs = 1)
+        self.assertEqual(failures, ["broken"])
+        self.assertEqual(calls, [("first", None), ("broken", None), ("last", None)])
+
+    def test_run_parallel(self):
+        if mock == None: self.skipTest("Skipping test: mock unavailable")
+
+        # the output of each of the repositories is printed at once (after
+        # its header) even with the repositories running at the same time,
+        # and the slower failure is still reported first (configuration order)
+        def method(name, url, output = None):
+            if output == None: return True
+            if name == "broken0": time.sleep(0.2)
+            for index in range(3):
+                output.append("%s %d" % (name, index))
+                time.sleep(0.01)
+            return not name.startswith("broken")
+
+        repositories = [("warmup", "git@github.com:owner/warmup.git")]
+        for name in ("broken0", "repo0", "repo1", "repo2", "broken1", "repo3"):
+            repositories.append((name, "git@github.com:owner/%s.git" % name))
+
+        with mock.patch("builtins.print") as _print:
+            failures = bootstrap._run(method, repositories, jobs = 4)
+
+        lines = [call[0][0] for call in _print.call_args_list]
+        headers = [index for index, line in enumerate(lines) if line.startswith("[")]
+        self.assertEqual(failures, ["broken0", "broken1"])
+        self.assertEqual(lines[0], "[1/7] warmup")
+        self.assertEqual(len(headers), 7)
+        self.assertEqual([lines[index].split("]")[0] for index in headers], [
+            "[%d/7" % count for count in range(1, 8)
+        ])
+        for index in headers[1:]:
+            name = lines[index].split(" ")[1]
+            self.assertEqual(lines[index + 1:index + 4], ["%s %d" % (name, count) for count in range(3)])
+            self.assertEqual(lines[index].endswith(" (failed)"), name.startswith("broken"))
+
+    def test_run_hosts(self):
+        if mock == None: self.skipTest("Skipping test: mock unavailable")
+
+        # the first repository of each of the hosts runs before all of the
+        # other ones and without capture of the output, so that it is able
+        # to interact with the terminal (eg: confirm an unknown host key)
+        starts = []
+        lock = threading.Lock()
+        def method(name, url, output = None):
+            with lock: starts.append((name, output == None))
+            return True
+
+        with mock.patch("builtins.print"):
+            failures = bootstrap._run(method, [
+                ("a", "git@github.com:owner/a.git"),
+                ("b", "git@github.com:owner/b.git"),
+                ("c", "ssh://git@gitlab.example.com:2222/group/c.git"),
+                ("d", "ssh://git@gitlab.example.com:2222/group/d.git"),
+                ("e", "git@github.com:owner/e.git")
+            ], jobs = 2)
+
+        self.assertEqual(failures, [])
+        self.assertEqual(starts[:2], [("a", True), ("c", True)])
+        self.assertEqual(sorted(starts[2:]), [("b", False), ("d", False), ("e", False)])
+
+    def test_run_concurrency(self):
+        if mock == None: self.skipTest("Skipping test: mock unavailable")
+
+        # no more than the number of jobs run at the same time and that
+        # number is actually reached (the execution is parallel)
+        state = dict(running = 0, maximum = 0)
+        lock = threading.Lock()
+        def method(name, url, output = None):
+            with lock:
+                state["running"] += 1
+                state["maximum"] = max(state["maximum"], state["running"])
+            time.sleep(0.05)
+            with lock: state["running"] -= 1
+            return True
+
+        repositories = [("repo%d" % index, "git@github.com:owner/repo%d.git" % index) for index in range(12)]
+        with mock.patch("builtins.print"):
+            failures = bootstrap._run(method, repositories, jobs = 3)
+
+        self.assertEqual(failures, [])
+        self.assertEqual(state["maximum"], 3)
+
+    def test_call(self):
+        if mock == None: self.skipTest("Skipping test: mock unavailable")
+
+        # an unexpected error is converted into a failure with its message,
+        # kept in the output (parallel) or printed (sequential)
+        def method(name, url, output = None): raise ValueError("boom")
+        output = []
+        self.assertEqual(bootstrap._call(method, "repo", "url", output = output), False)
+        self.assertEqual(output, ["Error for 'repo' (boom)"])
+
+        with mock.patch("builtins.print") as _print:
+            self.assertEqual(bootstrap._call(method, "repo", "url"), False)
+        _print.assert_called_once_with("Error for 'repo' (boom)")
+
+        # an interruption (ctrl+c) is not an error, so it still stops
+        def interrupt(name, url, output = None): raise KeyboardInterrupt()
+        self.assertRaises(KeyboardInterrupt, bootstrap._call, interrupt, "repo", "url")
+
+    def test_call_parallel(self):
+        if mock == None: self.skipTest("Skipping test: mock unavailable")
+
+        # an error inside one of the worker threads fails only its own
+        # repository, the remaining ones are still processed
+        def method(name, url, output = None):
+            if name == "broken": raise ValueError("boom")
+            return True
+
+        repositories = [(name, "git@github.com:owner/%s.git" % name) for name in ("a", "broken", "b", "c")]
+        with mock.patch("builtins.print") as _print:
+            failures = bootstrap._run(method, repositories, jobs = 2)
+        lines = [call[0][0] for call in _print.call_args_list]
+        self.assertEqual(failures, ["broken"])
+        self.assertIn("Error for 'broken' (boom)", lines)
+        self.assertEqual(len([line for line in lines if line.startswith("[")]), 4)
+
+    def test_jobs(self):
+        if mock == None: self.skipTest("Skipping test: mock unavailable")
+
+        # the environment takes precedence over the configuration that takes
+        # precedence over the default value, all bounded to the valid range
+        with mock.patch.dict(os.environ, dict(BOOTSTRAP_JOBS = "")):
+            self.assertEqual(bootstrap._jobs(dict()), bootstrap.JOBS)
+            self.assertEqual(bootstrap._jobs(dict(jobs = 2)), 2)
+            self.assertEqual(bootstrap._jobs(dict(jobs = 0)), 1)
+            self.assertEqual(bootstrap._jobs(dict(jobs = -4)), 1)
+            self.assertEqual(bootstrap._jobs(dict(jobs = 10000)), bootstrap.MAX_JOBS)
+
+        with mock.patch.dict(os.environ, dict(BOOTSTRAP_JOBS = "3")):
+            self.assertEqual(bootstrap._jobs(dict(jobs = 2)), 3)
+        with mock.patch.dict(os.environ, dict(BOOTSTRAP_JOBS = "1")):
+            self.assertEqual(bootstrap._jobs(dict()), 1)
+
+    def test_jobs_invalid(self):
+        if mock == None: self.skipTest("Skipping test: mock unavailable")
+
+        # an invalid number of jobs is an error (instead of an unexpected
+        # exception or of a silent fallback to another value)
+        for value in ("many", "1.5", "4; touch pwned"):
+            with mock.patch.dict(os.environ, dict(BOOTSTRAP_JOBS = value)):
+                self.assertRaises(RuntimeError, bootstrap._jobs, dict())
+        with mock.patch.dict(os.environ, dict(BOOTSTRAP_JOBS = "")):
+            for value in ("many", None, []):
+                self.assertRaises(RuntimeError, bootstrap._jobs, dict(jobs = value))
 
     def test_repositories(self):
         config = dict(
@@ -347,6 +584,41 @@ class BootstrapTest(unittest.TestCase):
         config = dict(services = ["github"])
         self.assertRaises(RuntimeError, bootstrap._repositories, config)
 
+    def test_url(self):
+        # the names of the repositories may use letters, digits, dots,
+        # underscores and dashes (eg: the special .github repository)
+        for name in (".github", "3d", "omni_api", "a.b-c"):
+            self.assertEqual(
+                bootstrap._url("github", "git@github.com:owner/{name}.git", name),
+                "git@github.com:owner/%s.git" % name
+            )
+        self.assertEqual(
+            bootstrap._url("gitlab", "ssh://git@gitlab.example.com:2222/~group/{name}.git", "a"),
+            "ssh://git@gitlab.example.com:2222/~group/a.git"
+        )
+
+    def test_url_invalid(self):
+        # as the names and the URLs are used in shell commands the ones with
+        # shell special characters (eg: command substitution), that git takes
+        # as options or that point to other directories are refused
+        url = "git@github.com:owner/{name}.git"
+        for name in (
+            "x; touch pwned", "$(touch pwned)", "`touch pwned`", "a b", "a|b",
+            "a&b", "a>b", "-x", "--upload-pack=x", ".", "..", "", 5, None
+        ):
+            self.assertRaises(RuntimeError, bootstrap._url, "github", url, name)
+
+        for url in (
+            "git@github.com:owner/{name}.git; touch pwned",
+            "git@github.com:owner/{name} .git",
+            "git@github.com:$(id)/{name}.git",
+            "-upload/{name}",
+            "git@github.com:{other}/{name}.git",
+            "git@github.com:{0}/{name}.git",
+            "git@github.com:owner/{name"
+        ):
+            self.assertRaises(RuntimeError, bootstrap._url, "github", url, "hello")
+
     def test_execute(self):
         # the exit code of the command is returned so that the
         # callers are able to detect the failed commands
@@ -359,6 +631,32 @@ class BootstrapTest(unittest.TestCase):
         with mock.patch("builtins.print") as _print:
             bootstrap.execute("exit 0", verbose = True)
         _print.assert_called_once_with("exit 0")
+
+    def test_execute_output(self):
+        # with an output list the command and its (merged) output are kept
+        # in the list instead of printed, as used in the parallel execution
+        output = []
+        command = "%s -c \"import sys; print('out'); sys.stderr.write('err\\n'); sys.exit(2)\"" % PYTHON
+        result = bootstrap.execute(command, output = output)
+        self.assertEqual(result, 2)
+        self.assertEqual(output[0], command)
+        self.assertEqual(sorted(output[1].split()), ["err", "out"])
+
+        # without verbose the command is not kept and a command
+        # without any output adds nothing to the list
+        output = []
+        self.assertEqual(bootstrap.execute("exit 0", verbose = False, output = output), 0)
+        self.assertEqual(output, [])
+
+        # an output that is not valid UTF-8 is still kept (replacing
+        # the invalid characters) instead of failing the repository
+        output = []
+        bootstrap.execute(
+            "%s -c \"import sys; getattr(sys.stdout, 'buffer', sys.stdout).write(b'\\xff')\"" % PYTHON,
+            verbose = False,
+            output = output
+        )
+        self.assertEqual(output, [u"\ufffd"])
 
     def test_download(self):
         engine = _engine(os.path.join(self.path, "engine"))
@@ -983,6 +1281,27 @@ class BootstrapTest(unittest.TestCase):
             mock.patch("builtins.print") as _print:
             self.assertEqual(bootstrap.main(), 1)
         self.assertIn("'bootstrap.json' not found", _print.call_args[0][0])
+
+    def test_main_interrupt(self):
+        if mock == None: self.skipTest("Skipping test: mock unavailable")
+
+        # an interruption (ctrl+c) stops the script with the conventional
+        # exit code and without a traceback
+        with mock.patch.object(bootstrap, "load", return_value = dict()),\
+            mock.patch.object(bootstrap, "update", side_effect = KeyboardInterrupt()),\
+            mock.patch.object(sys, "argv", ["bootstrap.py", "--update"]),\
+            mock.patch("builtins.print") as _print:
+            self.assertEqual(bootstrap.main(), 130)
+        _print.assert_called_once_with("Interrupted")
+
+    def _remotes(self, names):
+        # creates a local repository for each of the names, returning
+        # the (clone) URL template that is shared by all of them
+        for name in names:
+            address = _repository(os.path.join(self.path, "remotes", name), {
+                "README.md" : name.encode("utf-8")
+            })
+        return address.rsplit("/", 1)[0] + "/{name}"
 
     def _serve(self, status = 200):
         # starts a local HTTP server, that is stopped at the end of the

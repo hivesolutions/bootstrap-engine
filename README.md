@@ -38,6 +38,8 @@ The `bootstrap.sh` and `update.sh` scripts (`bootstrap.bat` and `update.bat` und
 
 In case any of the repositories fails to be cloned or updated the scripts list the ones that failed and exit with an error.
 
+The repositories are cloned and updated 8 at a time (in parallel), with the output of each one of them printed at once when it finishes, and the first repository of each host runs before the others so that a prompt (eg: an unknown SSH host key) is answered only once. Set the `BOOTSTRAP_JOBS` variable (or the `jobs` value of the configuration) to change the number of repositories at a time, eg: `BOOTSTRAP_JOBS=1 ./update.sh` runs them one at a time, as needed for SSH keys that ask for a passphrase without an SSH agent.
+
 ## Configuration
 
 ```json
@@ -64,10 +66,13 @@ In case any of the repositories fails to be cloned or updated the scripts list t
 | `origin` | The address of the configuration repository, from where `--download` retrieves the `bootstrap.json` file |
 | `branch` | The branch of the configuration repository, `master` by default |
 | `engine` | The address of the engine repository, this repository by default |
+| `jobs` | The number of repositories cloned or updated at a time, `8` by default (at most `32`), the `BOOTSTRAP_JOBS` variable takes precedence |
 | `services.<name>.url` | The clone address of the repositories, with `{name}` replaced by the name of each repository |
 | `services.<name>.active` | If the repositories of the service are cloned and updated, `true` by default |
 | `services.<name>.repositories` | The names of the repositories of the service |
 | `services.<name>.minimal` | The names of the repositories used by `--update-minimal` |
+
+As the names and the clone addresses of the repositories are used in shell commands they may only contain letters, digits and the `.`, `_` and `-` characters (plus `@`, `:`, `/`, `~` and `+` for the addresses), a repository listed more than once (eg: under two services) is handled only once.
 
 ## Access
 
