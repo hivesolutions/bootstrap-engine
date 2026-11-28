@@ -680,6 +680,48 @@ class BootstrapTest(unittest.TestCase):
         self.assertEqual(_read(os.path.join("hello", "README.md")), b"work in progress")
         self.assertEqual(_read(os.path.join("hello", "CHANGES.md")), b"changes")
 
+    def test_update_stash_index(self):
+        # a file with different staged and working tree versions keeps both
+        # of them after an update that pulls other changes (with a merge and
+        # with a rebase), as the stash is applied back with the index
+        for rebase in ("false", "true"):
+            url = self._remotes(["hello"]) if rebase == "false" else url
+            remote = os.path.join(self.path, "remotes", "hello")
+            bootstrap.update(dict(services = dict(local = dict(url = url, repositories = ["hello"]))))
+            _git("hello", "config", "pull.rebase", rebase)
+            _write(os.path.join("hello", "README.md"), b"staged version")
+            _git("hello", "add", "README.md")
+            _write(os.path.join("hello", "README.md"), b"working version")
+            _commit(remote, { "CHANGES-%s.md" % rebase : b"changes" })
+
+            output = []
+            result = bootstrap._update("hello", url.replace("{name}", "hello"), output = output)
+            self.assertEqual(result, True, "\n".join(output))
+            self.assertEqual(_read(os.path.join("hello", "CHANGES-%s.md" % rebase)), b"changes")
+            self.assertEqual(_git_output("hello", "status", "--porcelain", "--untracked-files=no"), "MM README.md\n")
+            self.assertEqual(_git_output("hello", "show", ":README.md"), "staged version")
+            self.assertEqual(_read(os.path.join("hello", "README.md")), b"working version")
+            self.assertEqual(_git_output("hello", "stash", "list").strip(), "")
+            _git("hello", "reset", "--quiet", "--hard")
+
+    def test_stash(self):
+        # a stash is only reported as created when it really is, a clean (or
+        # broken) repository has nothing to stash and a previous stash is
+        # never taken as the one just created
+        url = self._remotes(["hello"])
+        bootstrap.update(dict(services = dict(local = dict(url = url, repositories = ["hello"]))))
+        self.assertEqual(bootstrap._stash("hello", "nothing"), False)
+        os.makedirs(os.path.join("broken", ".git"))
+        self.assertEqual(bootstrap._stash("broken", "broken"), False)
+
+        _write(os.path.join("hello", "README.md"), b"work in progress")
+        self.assertEqual(bootstrap._stash("hello", "first"), True)
+        self.assertEqual(_read(os.path.join("hello", "README.md")), b"hello")
+        self.assertEqual(bootstrap._stash("hello", "second"), False)
+        self.assertEqual(bootstrap._unstash("hello"), True)
+        self.assertEqual(_read(os.path.join("hello", "README.md")), b"work in progress")
+        self.assertEqual(_git_output("hello", "stash", "list").strip(), "")
+
     def test_update_autostash_conflict(self):
         # uncommitted changes that conflict with the pulled ones are never
         # lost, they stay either in the working tree or in the stash

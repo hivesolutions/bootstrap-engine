@@ -148,14 +148,15 @@ BOOTSTRAP_COMMANDS = (
 operation for a repository """
 
 UPDATE_COMMANDS = (
-    "cd {name} && git -c rebase.autoStash=true -c merge.autoStash=true pull && git fetch --prune && git submodule init && git submodule update && git submodule foreach git checkout master && git submodule foreach git -c rebase.autoStash=true -c merge.autoStash=true pull",
+    "cd {name} && git pull && git fetch --prune && git submodule init && git submodule update && git submodule foreach git checkout master && git submodule foreach git -c rebase.autoStash=true -c merge.autoStash=true pull",
 )
 """ The list of commands to be used for the update
-operation for a repository, the uncommitted changes are
-stashed during the pull and applied back afterwards (so that
-they never block the update), with conflicts they are kept in
-the stash, the options are set as configuration values as older
-versions of git ignore the unknown ones (no merge autostash) """
+operation for a repository, the uncommitted changes of the
+repository are stashed around the commands (keeping the staged
+changes staged) while the submodules use the autostash of git
+(so that they never block the update), the options are set as
+configuration values as older versions of git ignore the unknown
+ones (eg: without the autostash of merges) """
 
 FILES = {
     "nt" : (
@@ -334,16 +335,57 @@ def _update(name, url, output = None):
     return _pull(name, url, output = output)
 
 def _pull(name, url, output = None):
+    # stashes the uncommitted changes of the repository so that they never
+    # block the update (eg: a pull with rebase), instead of the autostash of
+    # git that applies them back without the staged changes (index)
+    stashed = _stash(name, "bootstrap: changes during the update")
+    if stashed == None:
+        _report(
+            "Unable to stash the changes of '%s' (eg: unresolved conflicts)" % name,
+            output = output
+        )
+        return False
+
     # iterates over each of the update commands
     # and creates the "final" command value using
     # the repository values and then executes it, stopping
     # at the first command that fails
+    result = True
     for update_command in UPDATE_COMMANDS:
         command = update_command.format(name = name, url = url)
-        result = execute(command, output = output)
-        if not result == 0: return False
+        result = execute(command, output = output) == 0
+        if not result: break
 
-    return True
+    # applies the stashed changes back (whatever the result of the update),
+    # a repository whose changes conflict with the update keeps them in
+    # the stash (as git does) and is reported as a failure
+    if stashed and not _unstash(name):
+        _report(
+            "The changes of '%s' conflict with the update, they are kept in the stash" % name,
+            output = output
+        )
+        return False
+    return result
+
+def _stash(name, message):
+    # stashes the uncommitted changes (to tracked files) of the repository,
+    # returning if a stash was really created (eg: changes that are only
+    # inside of a submodule are not stashed), so that a previous stash (of
+    # the user) is never the one applied back, or unset when it fails, a
+    # repository without a status (eg: broken) is not stashed so that the
+    # operation reports the error of git itself
+    changes = _git(name, "status", "--porcelain", "--untracked-files=no")
+    if changes == None or not changes.strip(): return False
+    previous = _git(name, "rev-parse", "--quiet", "--verify", "refs/stash")
+    if not _git(name, "stash", "push", "--quiet", "--message", message, code = True) == 0: return None
+    return not _git(name, "rev-parse", "--quiet", "--verify", "refs/stash") == previous
+
+def _unstash(name):
+    # applies the stash back with the staged changes staged, falling back
+    # to applying it without them (keeping the contents) and keeping it in
+    # the stash (as git does) when it can not be applied at all
+    if _git(name, "stash", "pop", "--quiet", "--index", code = True) == 0: return True
+    return _git(name, "stash", "pop", "--quiet", code = True) == 0
 
 def _gone(name, output = None):
     # retrieves the remote and the (remote) branch of the current branch,
@@ -367,23 +409,14 @@ def _gone(name, output = None):
     # repository that can not be stashed (eg: unresolved conflicts) is not
     # switched as only the user can resolve it
     branch = reference.split("/", 2)[-1]
-    changes = _git(name, "status", "--porcelain", "--untracked-files=no")
-    if changes == None: return False
-    message = "bootstrap: changes of %s (gone from the remote)" % branch
-    previous = _git(name, "rev-parse", "--quiet", "--verify", "refs/stash")
-    if changes.strip() and not _git(name, "stash", "push", "--quiet", "--message", message, code = True) == 0:
+    stashed = _stash(name, "bootstrap: changes of %s (gone from the remote)" % branch)
+    if stashed == None:
         _report(
             "Branch '%s' of '%s' is gone from the remote, not switching (unable to stash the changes)" %\
             (branch, name),
             output = output
         )
         return False
-
-    # verifies that a stash was really created (eg: changes that are only
-    # inside of a submodule are not stashed), so that a previous stash
-    # (of the user) is never the one that is applied back
-    stashed = bool(changes.strip()) and\
-        not _git(name, "rev-parse", "--quiet", "--verify", "refs/stash") == previous
 
     # switches the repository to the default branch of the remote, keeping
     # the gone branch and never overwriting local files (eg: ignored by the
@@ -404,7 +437,7 @@ def _gone(name, output = None):
                 output = output
             )
             return True
-        restored = not stashed or _git(name, "stash", "pop", "--quiet", "--index", code = True) == 0
+        restored = not stashed or _unstash(name)
         _report(
             "Branch '%s' of '%s' is gone from the remote, not switching to '%s' (local files would be overwritten%s)" %\
             (branch, name, default, not restored and ", the changes are in the stash" or ""),
