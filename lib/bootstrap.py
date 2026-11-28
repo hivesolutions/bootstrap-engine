@@ -88,6 +88,16 @@ URL_REGEX = re.compile(r"^[\w@:/.~+-]+\Z")
 must match, as they are used in shell commands no shell special
 characters (eg: spaces, quotes or semicolons) are allowed """
 
+ALIASES = {
+    "ssh.bitbucket.org" : "bitbucket.org",
+    "altssh.bitbucket.org" : "bitbucket.org",
+    "ssh.github.com" : "github.com"
+}
+""" The alternative names of the git hosts (eg: the SSH ones) that
+refer to the same service, so that an origin that uses an old (or an
+alternative) name of the host is fixed into the configured one, eg: the
+move of the SSH access of bitbucket into ssh.bitbucket.org """
+
 CONFIG_FILE = "bootstrap.json"
 """ The name of the configuration file, read from the
 current directory, that defines the origin of the configuration
@@ -427,15 +437,22 @@ def _fix(name, url, output = None):
 
 def _same(first, second):
     # two addresses refer to the same repository when both the host and
-    # the project match, whatever their protocol, the project is compared
+    # the project match, whatever their protocol and the name of the host
+    # (eg: bitbucket.org and ssh.bitbucket.org), the project is compared
     # case insensitively only for the hosts that are known to be case
     # insensitive (eg: github), as a plain git server may not be
     first_kind, first_host, first_project = _host(first)
     _second_kind, second_host, second_project = _host(second)
     if not first_host or not first_project: return False
-    if not first_host.lower() == second_host.lower(): return False
+    if not _canonical(first_host) == _canonical(second_host): return False
     if first_kind: return first_project.lower() == second_project.lower()
     return first_project == second_project
+
+def _canonical(host):
+    # returns the canonical (lower case) name of the host, resolving
+    # its alternative names (eg: ssh.bitbucket.org into bitbucket.org)
+    host = host.lower()
+    return ALIASES.get(host, host)
 
 def _run(method, repositories, jobs = 1):
     # in case a single job is requested runs the method for each of
@@ -812,7 +829,7 @@ def _host(address):
 
     # determines the kind of the host from its name, an unknown
     # kind means that only the git retrieval is possible
-    if host.lower() == "github.com": kind = "github"
+    if _canonical(host) == "github.com": kind = "github"
     elif "gitlab" in host.lower(): kind = "gitlab"
     else: kind = None
 
