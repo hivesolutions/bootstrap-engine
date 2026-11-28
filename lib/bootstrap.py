@@ -400,8 +400,10 @@ def _run(method, repositories, jobs = 1):
     # probes each of the hosts once (and sequentially) before the parallel
     # execution, so that an interaction with the terminal (eg: confirming
     # an unknown SSH host key) happens once per host and not once per job
+    # (local addresses are not probed, as they never prompt)
     hosts = set()
     for name, url in repositories:
+        if _local(url): continue
         host = _host(url)[1]
         if host in hosts: continue
         hosts.add(host)
@@ -409,31 +411,38 @@ def _run(method, repositories, jobs = 1):
 
     # starts the structures that are shared by the worker threads
     # (under the lock) to pick the next repository and to report
-    # the progress and the failures of the operation
+    # the progress, the failures and the errors of the operation
     lock = threading.Lock()
     state = dict(index = 0, count = 0)
     failures = set()
+    errors = []
     total = len(repositories)
 
     def worker():
         while True:
             with lock:
-                if state["index"] == total: return
+                if errors or state["index"] == total: return
                 name, url = repositories[state["index"]]
                 state["index"] += 1
 
             # runs the method capturing its output, that is printed at
             # once (as a block) so that the outputs of the repositories
-            # running at the same time are never interleaved
+            # running at the same time are never interleaved, the failure
+            # is recorded before printing so that it's never lost and an
+            # error while printing stops the operation (in the main thread)
             output = []
             result = _call(method, name, url, output = output)
             with lock:
                 state["count"] += 1
-                suffix = not result and " (failed)" or ""
-                print("[%d/%d] %s%s" % (state["count"], total, name, suffix))
-                for line in output: print(line)
-                sys.stdout.flush()
                 if not result: failures.add(name)
+                suffix = not result and " (failed)" or ""
+                try:
+                    _print("[%d/%d] %s%s" % (state["count"], total, name, suffix))
+                    for line in output: _print(line)
+                    sys.stdout.flush()
+                except Exception as exception:
+                    errors.append(exception)
+                    return
 
     threads = [threading.Thread(target = worker) for _index in range(min(jobs, total))]
     for thread in threads:
@@ -444,6 +453,10 @@ def _run(method, repositories, jobs = 1):
     # main thread remains responsive to an interruption (ctrl+c)
     for thread in threads:
         while thread.is_alive(): thread.join(0.1)
+
+    # raises the error of a worker thread (if any) so that an operation
+    # that was stopped is never reported as a successful one
+    if errors: raise errors[0]
 
     # returns the names of the repositories that failed in the
     # order of the configuration (not the one of completion)
@@ -473,11 +486,29 @@ def _call(method, name, url, output = None):
         _report("Error for '%s' (%s)" % (name, exception), output = output)
         return False
 
+def _local(url):
+    # an address is a local one when it's a file URL or a path (without
+    # the colon of the SCP like notation, a windows drive is a path)
+    if url.startswith("file://"): return True
+    if "://" in url: return False
+    head = url.split("/", 1)[0]
+    if not ":" in head: return True
+    return len(head.split(":", 1)[0]) == 1
+
 def _report(message, output = None):
     # prints the message or keeps it in the output (list) when
     # the output is being captured (parallel execution)
-    if output == None: print(message)
+    if output == None: _print(message)
     else: output.append(message)
+
+def _print(message):
+    # prints the message replacing the characters that the encoding of
+    # the output (eg: an ascii or a windows console) can not represent,
+    # instead of failing (eg: a commit subject with accented characters)
+    try: print(message)
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+        print(message.encode(encoding, "replace").decode(encoding))
 
 def _jobs(config):
     # retrieves the number of jobs from the environment, the configuration
@@ -498,7 +529,9 @@ def _repositories(config, minimal = False):
     # clone URLs of their repositories, a repository that
     # is already listed (eg: by another service) is skipped
     # as it shares the same directory, keeping the first one
-    # and avoiding concurrent clones into that directory
+    # and avoiding concurrent clones into that directory, the
+    # names are compared case insensitively (on every system)
+    # as windows and macos would use the same directory
     repositories = []
     visited = set()
     services = config.get("services", {})
@@ -512,8 +545,8 @@ def _repositories(config, minimal = False):
             raise RuntimeError("Invalid %s for service '%s' (not a list)" % (key, service_name))
         for name in names:
             address = _url(service_name, url, name)
-            if name in visited: continue
-            visited.add(name)
+            if name.lower() in visited: continue
+            visited.add(name.lower())
             repositories.append((name, address))
 
     return repositories

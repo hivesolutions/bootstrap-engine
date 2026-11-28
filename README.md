@@ -81,7 +81,7 @@ The update fixes the common problems that would otherwise make a repository fail
 | `services.<name>.repositories` | The names of the repositories of the service |
 | `services.<name>.minimal` | The names of the repositories used by `--update-minimal` |
 
-As the names and the clone addresses of the repositories are used in shell commands they may only contain letters, digits and the `.`, `_` and `-` characters (plus `@`, `:`, `/`, `~` and `+` for the addresses), a repository listed more than once (eg: under two services) is handled only once.
+As the names and the clone addresses of the repositories are used in shell commands they may only contain letters, digits and the `.`, `_` and `-` characters (plus `@`, `:`, `/`, `~` and `+` for the addresses), a repository listed more than once (eg: under two services, with names compared case insensitively) is handled only once.
 
 ## Access
 

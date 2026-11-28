@@ -549,6 +549,20 @@ class BootstrapTest(unittest.TestCase):
         ), False)
         self.assertEqual(bootstrap._same("", "git@github.com:owner/hello.git"), False)
 
+    def test_update_parallel_case(self):
+        # a repository listed with names that only differ in case is handled
+        # once (on every system), as windows and macos would clone both into
+        # the same directory at the same time
+        url = self._remotes(["first", "second"])
+        config = dict(jobs = 4, services = dict(
+            local = dict(url = url, repositories = ["first", "second"]),
+            mirror = dict(url = url, repositories = ["First", "SECOND"])
+        ))
+
+        failures = bootstrap.update(config)
+        self.assertEqual(failures, [])
+        self.assertEqual([name for name, _url in bootstrap._repositories(config)], ["first", "second"])
+
     def test_run(self):
         # with a single job the repositories run in order and without any
         # capture of the output, the failures keep the configuration order
@@ -633,6 +647,64 @@ class BootstrapTest(unittest.TestCase):
             ("run", name, False) for name in ("a", "b", "c", "d", "e")
         ])
 
+    def test_run_local(self):
+        if mock == None: self.skipTest("Skipping test: mock unavailable")
+
+        # local addresses (paths and file URLs) are never probed, as they
+        # never prompt and each path would otherwise count as a host
+        with mock.patch.object(bootstrap, "_probe") as probe,\
+            mock.patch("builtins.print"):
+            failures = bootstrap._run(lambda name, url, output = None: True, [
+                ("a", "/srv/remotes/a"),
+                ("b", "/srv/remotes/b"),
+                ("c", "file:///srv/remotes/c"),
+                ("d", "C:\\remotes\\d"),
+                ("e", "git@github.com:owner/e.git")
+            ], jobs = 4)
+        self.assertEqual(failures, [])
+        probe.assert_called_once_with("git@github.com:owner/e.git")
+
+    def test_run_encoding(self):
+        if mock == None: self.skipTest("Skipping test: mock unavailable")
+
+        # an output that the encoding of the standard output can not represent
+        # (eg: an accented commit subject in an ascii or windows console) is
+        # printed with replacements, without losing the results of the workers
+        import io as _io
+        stdout = _io.TextIOWrapper(_io.BytesIO(), encoding = "ascii")
+        def method(name, url, output = None):
+            output.append(u"commit: a\u00e7\u00e3o \u2713")
+            return not name == "broken"
+
+        repositories = [(name, "git@github.com:owner/%s.git" % name) for name in ("a", "broken", "b", "c")]
+        with mock.patch.object(bootstrap, "_probe"),\
+            mock.patch.object(sys, "stdout", stdout):
+            failures = bootstrap._run(method, repositories, jobs = 2)
+            stdout.flush()
+            printed = stdout.buffer.getvalue().decode("ascii")
+
+        self.assertEqual(failures, ["broken"])
+        self.assertEqual(printed.count("commit: a??o ?"), 4)
+        self.assertIn("broken (failed)", printed)
+
+    def test_run_print_error(self):
+        if mock == None: self.skipTest("Skipping test: mock unavailable")
+
+        # an error while printing (eg: a closed standard output) stops the
+        # operation with that error, instead of a worker thread silently
+        # dying and the operation being reported as a successful one
+        calls = []
+        def method(name, url, output = None):
+            calls.append(name)
+            return True
+        def _print(message): raise IOError("closed")
+
+        repositories = [(name, "git@github.com:owner/%s.git" % name) for name in ("a", "b", "c", "d", "e", "f")]
+        with mock.patch.object(bootstrap, "_probe"),\
+            mock.patch.object(bootstrap, "_print", side_effect = _print):
+            self.assertRaises(IOError, bootstrap._run, method, repositories, jobs = 2)
+        self.assertTrue(len(calls) < len(repositories))
+
     def test_run_concurrency(self):
         if mock == None: self.skipTest("Skipping test: mock unavailable")
 
@@ -662,6 +734,17 @@ class BootstrapTest(unittest.TestCase):
         address = _repository(os.path.join(self.path, "remotes", "hello"), { "README.md" : b"hello" })
         self.assertEqual(bootstrap._probe(address), 0)
         self.assertNotEqual(bootstrap._probe(_address(os.path.join(self.path, "missing"))), 0)
+
+    def test_local(self):
+        for url in ("/srv/remotes/a", "remotes/a", "file:///srv/remotes/a", "C:\\remotes\\a", "C:/remotes/a"):
+            self.assertEqual(bootstrap._local(url), True, url)
+        for url in (
+            "git@github.com:owner/a.git",
+            "github.com:owner/a.git",
+            "ssh://git@gitlab.example.com:2222/group/a.git",
+            "https://github.com/owner/a.git"
+        ):
+            self.assertEqual(bootstrap._local(url), False, url)
 
     def test_call(self):
         if mock == None: self.skipTest("Skipping test: mock unavailable")
@@ -698,6 +781,19 @@ class BootstrapTest(unittest.TestCase):
         self.assertEqual(failures, ["broken"])
         self.assertIn("Error for 'broken' (boom)", lines)
         self.assertEqual(len([line for line in lines if line.startswith("[")]), 4)
+
+    def test_print(self):
+        if mock == None: self.skipTest("Skipping test: mock unavailable")
+
+        # a message that the encoding of the output can not represent is
+        # printed with replacements instead of raising an encoding error
+        import io as _io
+        stdout = _io.TextIOWrapper(_io.BytesIO(), encoding = "ascii")
+        with mock.patch.object(sys, "stdout", stdout):
+            bootstrap._print(u"a\u00e7\u00e3o")
+            bootstrap._print("plain")
+            stdout.flush()
+        self.assertEqual(stdout.buffer.getvalue().decode("ascii").splitlines(), ["a??o", "plain"])
 
     def test_jobs(self):
         if mock == None: self.skipTest("Skipping test: mock unavailable")
