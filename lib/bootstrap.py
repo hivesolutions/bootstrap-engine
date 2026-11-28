@@ -99,9 +99,10 @@ one), as older versions of git require it to stash the uncommitted
 changes (and every version to rebase them), never used when git is
 able to determine the identity of the machine """
 
-IDENTIFIED = None
-""" If git is able to determine the identity of the machine, unset
-until verified (only once) by the first command that is run """
+IDENTIFIED = dict()
+""" If git is able to determine the identity, for each repository (or
+for the current directory), as a repository may have an identity of
+its own, each one verified only once by the first command that runs """
 
 ALIASES = {
     "ssh.bitbucket.org" : "bitbucket.org",
@@ -281,7 +282,7 @@ def _bootstrap(name, url, output = None):
     # at the first command that fails
     for bootstrap_command in BOOTSTRAP_COMMANDS:
         command = bootstrap_command.format(name = name, url = url)
-        result = execute(command, output = output)
+        result = execute(command, output = output, path = name)
         if not result == 0: return False
 
     return True
@@ -341,7 +342,7 @@ def _pull(name, url, output = None):
     # at the first command that fails
     for update_command in UPDATE_COMMANDS:
         command = update_command.format(name = name, url = url)
-        result = execute(command, output = output)
+        result = execute(command, output = output, path = name)
         if not result == 0: return False
 
     return True
@@ -370,9 +371,9 @@ def _gone(name, output = None):
     branch = reference.split("/", 2)[-1]
     changes = _git(name, "status", "--porcelain", "--untracked-files=no")
     if changes == None: return False
-    stashed = bool(changes.strip())
     message = "bootstrap: changes of %s (gone from the remote)" % branch
-    if stashed and not _git(name, "stash", "push", "--quiet", "--message", message, code = True) == 0:
+    previous = _git(name, "rev-parse", "--quiet", "--verify", "refs/stash")
+    if changes.strip() and not _git(name, "stash", "push", "--quiet", "--message", message, code = True) == 0:
         _report(
             "Branch '%s' of '%s' is gone from the remote, not switching (unable to stash the changes)" %\
             (branch, name),
@@ -380,17 +381,24 @@ def _gone(name, output = None):
         )
         return False
 
+    # verifies that a stash was really created (eg: changes that are only
+    # inside of a submodule are not stashed), so that a previous stash
+    # (of the user) is never the one that is applied back
+    stashed = bool(changes.strip()) and\
+        not _git(name, "rev-parse", "--quiet", "--verify", "refs/stash") == previous
+
     # switches the repository to the default branch of the remote, keeping
     # the gone branch and never overwriting local files (eg: ignored by the
     # gone branch but tracked by the default one), which git can not restore,
-    # a switch that fails applies the stashed changes back (as they were)
+    # a switch that fails applies the stashed changes back as they were (with
+    # the staged changes staged), keeping them in the stash when it fails
     default = _default(name, remote)
     result = _git(name, "checkout", "--quiet", "--no-overwrite-ignore", default, code = True)
     if not result == 0:
-        if stashed: _git(name, "stash", "pop", "--quiet", code = True)
+        restored = not stashed or _git(name, "stash", "pop", "--quiet", "--index", code = True) == 0
         _report(
-            "Branch '%s' of '%s' is gone from the remote, not switching to '%s' (local files would be overwritten)" %\
-            (branch, name, default),
+            "Branch '%s' of '%s' is gone from the remote, not switching to '%s' (local files would be overwritten%s)" %\
+            (branch, name, default, not restored and ", the changes are in the stash" or ""),
             output = output
         )
         return False
@@ -424,7 +432,7 @@ def _git(name, *args, **kwargs):
         stdout = subprocess.PIPE,
         stderr = subprocess.PIPE,
         close_fds = not os.name == "nt",
-        env = _env()
+        env = _env(name)
     )
     stdout = process.communicate()[0]
     if code: return process.returncode
@@ -448,7 +456,7 @@ def _fix(name, url, output = None):
     current = current.strip()
     if current == url or not _same(current, url): return True
     command = "git -C %s remote set-url origin %s" % (name, url)
-    return execute(command, output = output) == 0
+    return execute(command, output = output, path = name) == 0
 
 def _same(first, second):
     # two addresses refer to the same repository when both the host and
@@ -646,15 +654,16 @@ def _url(service_name, url, name):
         raise RuntimeError("Invalid url '%s' for service '%s'" % (url, service_name))
     return url
 
-def execute(command, verbose = VERBOSE, output = None):
+def execute(command, verbose = VERBOSE, output = None, path = None):
     # in case no output list is provided prints the command string
     # (if verbose) then creates a new subprocess with the shell
     # returning the exit code of the command to the caller,
-    # the output is flushed so that it stays in order
+    # the output is flushed so that it stays in order, the path
+    # is the one of the repository targeted by the command
     if output == None:
         if verbose: print(command)
         sys.stdout.flush()
-        return subprocess.call(command, shell = True, env = _env())
+        return subprocess.call(command, shell = True, env = _env(path))
 
     # otherwise runs the command capturing its (merged) output into
     # the list, so that it is printed at once (parallel execution),
@@ -667,14 +676,14 @@ def execute(command, verbose = VERBOSE, output = None):
         stderr = subprocess.STDOUT,
         close_fds = not os.name == "nt",
         shell = True,
-        env = _env()
+        env = _env(path)
     )
     data = process.communicate()[0]
     data = data.decode("utf-8", "replace").rstrip()
     if data: output.append(data)
     return process.returncode
 
-def _env():
+def _env(path = None):
     # builds the environment of the commands, in which git never prompts
     # for credentials (eg: a broken credential helper of an HTTPS origin)
     # as such a prompt blocks the operation, unless explicitly enabled, and
@@ -684,31 +693,34 @@ def _env():
     env.setdefault("GIT_TERMINAL_PROMPT", "0")
     env.setdefault("GIT_CEILING_DIRECTORIES", os.getcwd())
 
-    # uses the fallback identity on a machine where git is not able to
-    # determine one (eg: a new machine), so that the uncommitted changes
-    # can still be stashed, the variables that are set are kept
-    if not _identified():
+    # uses the fallback identity where git is not able to determine one
+    # (eg: a new machine), so that the uncommitted changes can still be
+    # stashed, resolved in the repository (when provided) as its own
+    # identity must never be overridden, the variables that are set are kept
+    if not _identified(path):
         for name, value in IDENTITY.items(): env.setdefault(name, value)
     return env
 
-def _identified():
-    # verifies (only once) that git is able to determine the identity
-    # of the machine (eg: configured globally), a missing git counts as
-    # identified as no operation is possible without it anyway
-    global IDENTIFIED
-    if IDENTIFIED == None:
+def _identified(path = None):
+    # verifies (once per repository) that git is able to determine the
+    # identity, inside of the repository so that its own configuration
+    # counts, a path that is not a directory (eg: not cloned yet) uses the
+    # current directory and a missing git counts as identified, as no
+    # operation is possible without it anyway
+    path = path and os.path.isdir(path) and path or "."
+    if not path in IDENTIFIED:
         devnull = open(os.devnull, "wb")
         try:
-            IDENTIFIED = subprocess.call(
-                ["git", "var", "GIT_COMMITTER_IDENT"],
+            IDENTIFIED[path] = subprocess.call(
+                ["git", "-C", path, "var", "GIT_COMMITTER_IDENT"],
                 stdout = devnull,
                 stderr = devnull
             ) == 0
         except OSError:
-            IDENTIFIED = True
+            IDENTIFIED[path] = True
         finally:
             devnull.close()
-    return IDENTIFIED
+    return IDENTIFIED[path]
 
 def download(origin = None, verbose = VERBOSE):
     """

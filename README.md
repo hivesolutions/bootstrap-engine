@@ -46,10 +46,10 @@ The update fixes the common problems that would otherwise make a repository fail
 
 * An origin that points to the repository using another address (eg: cloned using HTTPS, with a credential helper that is now broken, or using an old name of the host of the same service, as `bitbucket.org` now moved into `ssh.bitbucket.org`) is changed to the address of the configuration (SSH), an origin that points to another repository (eg: a fork) is left as it is
 * Uncommitted changes never block the update (eg: a pull with rebase), they are stashed during the pull and applied back afterwards, staying in the stash in case they conflict with the pulled changes
-* A branch that is gone from the remote (eg: deleted when its pull request was merged) is switched to the default branch of the remote and updated, its uncommitted changes are stashed first (`git stash list`) and the gone branch is kept, a repository with unresolved conflicts is never switched
+* A branch that is gone from the remote (eg: deleted when its pull request was merged) is switched to the default branch of the remote and updated, its uncommitted changes are stashed first (`git stash list`) and applied back (staged ones staged) when the switch fails, the gone branch is kept and a repository with unresolved conflicts is never switched
 * An empty directory is cloned into, while a directory that is not a git repository is reported and no command is run inside of it (git never looks above the current directory)
 * git never prompts for credentials (`GIT_TERMINAL_PROMPT=0`), so a missing credential fails the repository instead of blocking the update
-* A machine where git has no identity (eg: a new one) uses a fallback one (`Bootstrap <bootstrap@localhost>`) so that the changes can still be stashed, as older versions of git require it
+* A repository for which git has no identity (neither its own nor the one of the machine, eg: a new machine) uses a fallback one (`Bootstrap <bootstrap@localhost>`) so that the changes can still be stashed, as older versions of git require it
 
 ## Configuration
 

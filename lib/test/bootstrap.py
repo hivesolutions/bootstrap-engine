@@ -575,6 +575,64 @@ class BootstrapTest(unittest.TestCase):
         self.assertEqual(self._current("hello"), "feat/merged")
         self.assertEqual(_read(os.path.join("hello", "settings.ini")), b"local secrets")
 
+    def test_update_gone_stash_existing(self):
+        if mock == None: self.skipTest("Skipping test: mock unavailable")
+
+        # changes that are only inside of a submodule are not stashed (the stash
+        # succeeds without creating one), so a failed switch must never apply
+        # back (and drop) the previous stash of the user instead
+        url = self._remotes(["hello", "lib"])
+        remote = os.path.join(self.path, "remotes", "hello")
+        _commit(remote, { "settings.ini" : b"default" })
+        environ = dict(GIT_CONFIG_COUNT = "1", GIT_CONFIG_KEY_0 = "protocol.file.allow", GIT_CONFIG_VALUE_0 = "always")
+        _git(remote, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", url.replace("{name}", "lib"), "lib")
+        _commit(remote, { "SUBMODULE.md" : b"lib" })
+        with mock.patch.dict(os.environ, environ):
+            bootstrap.update(dict(services = dict(local = dict(url = url, repositories = ["hello"]))))
+            self.assertEqual(_read(os.path.join("hello", "lib", "README.md")), b"lib")
+            _write(os.path.join("hello", "README.md"), b"unrelated work")
+            _git("hello", "stash", "push", "--quiet", "--message", "unrelated")
+            _git("hello", "checkout", "--quiet", "-b", "feat/merged")
+            _git("hello", "rm", "--quiet", "settings.ini")
+            _commit("hello", { ".gitignore" : b"settings.ini\n" })
+            _git("hello", "push", "--quiet", "--set-upstream", "origin", "feat/merged")
+            _write(os.path.join("hello", "settings.ini"), b"local secrets")
+            _write(os.path.join("hello", "lib", "README.md"), b"submodule work")
+            _git(remote, "branch", "-D", "feat/merged")
+
+            result = bootstrap._update("hello", url.replace("{name}", "hello"), output = [])
+
+        self.assertEqual(result, False)
+        self.assertEqual(self._current("hello"), "feat/merged")
+        self.assertIn("unrelated", _git_output("hello", "stash", "list"))
+        self.assertEqual(_read(os.path.join("hello", "README.md")), b"hello")
+        self.assertEqual(_read(os.path.join("hello", "lib", "README.md")), b"submodule work")
+
+    def test_update_gone_index(self):
+        # a failed switch applies the stashed changes back with the staged
+        # changes still staged, keeping both versions of a file (index and
+        # working tree) as they were before the update
+        url = self._remotes(["hello"])
+        remote = os.path.join(self.path, "remotes", "hello")
+        _commit(remote, { "settings.ini" : b"default" })
+        bootstrap.update(dict(services = dict(local = dict(url = url, repositories = ["hello"]))))
+        _git("hello", "checkout", "--quiet", "-b", "feat/merged")
+        _git("hello", "rm", "--quiet", "settings.ini")
+        _commit("hello", { ".gitignore" : b"settings.ini\n" })
+        _git("hello", "push", "--quiet", "--set-upstream", "origin", "feat/merged")
+        _write(os.path.join("hello", "settings.ini"), b"local secrets")
+        _write(os.path.join("hello", "README.md"), b"staged version")
+        _git("hello", "add", "README.md")
+        _write(os.path.join("hello", "README.md"), b"working version")
+        _git(remote, "branch", "-D", "feat/merged")
+
+        result = bootstrap._update("hello", url.replace("{name}", "hello"), output = [])
+        self.assertEqual(result, False)
+        self.assertEqual(_git_output("hello", "status", "--porcelain", "--untracked-files=no"), "MM README.md\n")
+        self.assertEqual(_git_output("hello", "show", ":README.md"), "staged version")
+        self.assertEqual(_read(os.path.join("hello", "README.md")), b"working version")
+        self.assertEqual(_git_output("hello", "stash", "list").strip(), "")
+
     def test_update_autostash(self):
         # uncommitted changes never block the update (eg: a pull with rebase),
         # they are stashed during the pull and applied back afterwards
@@ -605,6 +663,40 @@ class BootstrapTest(unittest.TestCase):
         working = _read(os.path.join("hello", "README.md")).decode("utf-8")
         stash = _git_output("hello", "stash", "show", "-p") if _git_output("hello", "stash", "list").strip() else ""
         self.assertTrue("local version" in working or "+local version" in stash, (working, stash))
+
+    def test_update_identity(self):
+        if mock == None: self.skipTest("Skipping test: mock unavailable")
+
+        # on a machine without an identity a repository with an identity of
+        # its own keeps it (eg: as the committer of its rebased commits), the
+        # fallback identity is only used where no identity exists at all
+        url = self._remotes(["hello"])
+        remote = os.path.join(self.path, "remotes", "hello")
+        bootstrap.update(dict(services = dict(local = dict(url = url, repositories = ["hello"]))))
+        _git("hello", "config", "pull.rebase", "true")
+        _git("hello", "config", "user.name", "Actual Developer")
+        _git("hello", "config", "user.email", "developer@example.com")
+        subprocess.check_call(
+            ["git", "-C", "hello", "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty", "-m", "local"]
+        )
+        _commit(remote, { "CHANGES.md" : b"changes" })
+
+        home = os.path.join(self.path, "home")
+        _write(os.path.join(home, ".gitconfig"), b"[user]\n\tuseConfigOnly = true\n")
+        environ = dict(HOME = home, GIT_CONFIG_NOSYSTEM = "1", XDG_CONFIG_HOME = home)
+        with mock.patch.dict(os.environ, environ),\
+            mock.patch.object(bootstrap, "IDENTIFIED", dict()):
+            for name in list(bootstrap.IDENTITY.keys()) + ["EMAIL", "GIT_CONFIG_GLOBAL"]:
+                os.environ.pop(name, None)
+            output = []
+            result = bootstrap._update("hello", url.replace("{name}", "hello"), output = output)
+
+        self.assertEqual(result, True, "\n".join(output))
+        self.assertEqual(_read(os.path.join("hello", "CHANGES.md")), b"changes")
+        self.assertEqual(
+            _git_output("hello", "log", "-1", "--format=%s|%cn|%ce").strip(),
+            "local|Actual Developer|developer@example.com"
+        )
 
     def test_update_local_branch(self):
         # a branch that was never pushed (no upstream) is not a gone one,
@@ -1220,15 +1312,18 @@ class BootstrapTest(unittest.TestCase):
 
         # without an identity (eg: a new machine) git uses the fallback one,
         # so that the changes can be stashed, keeping any variable that is
-        # set, while a machine with an identity never uses the fallback one
-        with mock.patch.object(bootstrap, "IDENTIFIED", False),\
+        # set, while an identified repository never uses the fallback one
+        os.mkdir("hello")
+        with mock.patch.object(bootstrap, "IDENTIFIED", { "." : False, "hello" : True }),\
             mock.patch.dict(os.environ, dict(GIT_AUTHOR_NAME = "Someone")):
             os.environ.pop("GIT_COMMITTER_EMAIL", None)
             env = bootstrap._env()
             self.assertEqual(env["GIT_AUTHOR_NAME"], "Someone")
             self.assertEqual(env["GIT_COMMITTER_EMAIL"], "bootstrap@localhost")
+            env = bootstrap._env("hello")
+            self.assertEqual("GIT_COMMITTER_EMAIL" in env, False)
 
-        with mock.patch.object(bootstrap, "IDENTIFIED", True),\
+        with mock.patch.object(bootstrap, "IDENTIFIED", { "." : True }),\
             mock.patch.dict(os.environ):
             for name in bootstrap.IDENTITY: os.environ.pop(name, None)
             env = bootstrap._env()
@@ -1238,28 +1333,34 @@ class BootstrapTest(unittest.TestCase):
         if mock == None: self.skipTest("Skipping test: mock unavailable")
 
         # a machine without any identity (no configuration and no automatic
-        # detection) is not identified, the variables of git identify it
+        # detection) is not identified, while a repository with an identity
+        # of its own is, as are the variables of git
         home = os.path.join(self.path, "home")
         _write(os.path.join(home, ".gitconfig"), b"[user]\n\tuseConfigOnly = true\n")
+        _git_code(self.workspace, "init", "--quiet", "hello")
+        subprocess.check_call(["git", "-C", "hello", "config", "user.name", "Actual Developer"])
+        subprocess.check_call(["git", "-C", "hello", "config", "user.email", "developer@example.com"])
         environ = dict(HOME = home, GIT_CONFIG_NOSYSTEM = "1", XDG_CONFIG_HOME = home)
         with mock.patch.dict(os.environ, environ):
             for name in list(bootstrap.IDENTITY.keys()) + ["EMAIL", "GIT_CONFIG_GLOBAL"]:
                 os.environ.pop(name, None)
-            with mock.patch.object(bootstrap, "IDENTIFIED", None):
+            with mock.patch.object(bootstrap, "IDENTIFIED", dict()):
                 self.assertEqual(bootstrap._identified(), False)
-                self.assertEqual(bootstrap.IDENTIFIED, False)
-            with mock.patch.object(bootstrap, "IDENTIFIED", None):
+                self.assertEqual(bootstrap._identified("hello"), True)
+                self.assertEqual(bootstrap._identified("missing"), False)
+                self.assertEqual(bootstrap.IDENTIFIED, { "." : False, "hello" : True })
+            with mock.patch.object(bootstrap, "IDENTIFIED", dict()):
                 os.environ.update(bootstrap.IDENTITY)
                 self.assertEqual(bootstrap._identified(), True)
 
-        # the result is verified only once (and then reused)
-        with mock.patch.object(bootstrap, "IDENTIFIED", True),\
+        # the result is verified only once per repository (and then reused)
+        with mock.patch.object(bootstrap, "IDENTIFIED", { "." : True }),\
             mock.patch.object(bootstrap.subprocess, "call") as call:
             self.assertEqual(bootstrap._identified(), True)
         call.assert_not_called()
 
         # a machine without git counts as identified
-        with mock.patch.object(bootstrap, "IDENTIFIED", None),\
+        with mock.patch.object(bootstrap, "IDENTIFIED", dict()),\
             mock.patch.object(bootstrap.subprocess, "call", side_effect = OSError("git")):
             self.assertEqual(bootstrap._identified(), True)
 
