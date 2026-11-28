@@ -584,7 +584,7 @@ class BootstrapTest(unittest.TestCase):
         url = self._remotes(["hello", "lib"])
         remote = os.path.join(self.path, "remotes", "hello")
         _commit(remote, { "settings.ini" : b"default" })
-        environ = dict(GIT_CONFIG_COUNT = "1", GIT_CONFIG_KEY_0 = "protocol.file.allow", GIT_CONFIG_VALUE_0 = "always")
+        environ = dict(GIT_ALLOW_PROTOCOL = "file")
         _git(remote, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", url.replace("{name}", "lib"), "lib")
         _commit(remote, { "SUBMODULE.md" : b"lib" })
         with mock.patch.dict(os.environ, environ):
@@ -676,9 +676,9 @@ class BootstrapTest(unittest.TestCase):
         _git("hello", "config", "pull.rebase", "true")
         _git("hello", "config", "user.name", "Actual Developer")
         _git("hello", "config", "user.email", "developer@example.com")
-        subprocess.check_call(
-            ["git", "-C", "hello", "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty", "-m", "local"]
-        )
+        _write(os.path.join("hello", "LOCAL.md"), b"local")
+        subprocess.check_call(["git", "-C", "hello", "add", "LOCAL.md"])
+        subprocess.check_call(["git", "-C", "hello", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "local"])
         _commit(remote, { "CHANGES.md" : b"changes" })
 
         home = os.path.join(self.path, "home")
