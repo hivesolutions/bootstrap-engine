@@ -88,6 +88,30 @@ URL_REGEX = re.compile(r"^[\w@:/.~+-]+\Z")
 must match, as they are used in shell commands no shell special
 characters (eg: spaces, quotes or semicolons) are allowed """
 
+FALLBACK_EMAIL = "bootstrap@localhost"
+""" The email used by git where no identity is configured (eg: a new
+machine), set as the EMAIL variable that git only uses when no email is
+configured (by the repository, a submodule or the machine), as older
+versions of git require an identity to stash the uncommitted changes """
+
+MIGRATIONS = {
+    "bitbucket.org" : "ssh.bitbucket.org"
+}
+""" The git hosts whose SSH access moved into another name of the host
+(eg: bitbucket moved it into ssh.bitbucket.org), applied to the SSH
+addresses of the configuration so that both the new clones and the origins
+of the existing ones move, even before the configuration is updated """
+
+ALIASES = {
+    "ssh.bitbucket.org" : "bitbucket.org",
+    "altssh.bitbucket.org" : "bitbucket.org",
+    "ssh.github.com" : "github.com"
+}
+""" The alternative names of the git hosts (eg: the SSH ones) that
+refer to the same service, so that an origin that uses an old (or an
+alternative) name of the host is fixed into the configured one, eg: the
+move of the SSH access of bitbucket into ssh.bitbucket.org """
+
 CONFIG_FILE = "bootstrap.json"
 """ The name of the configuration file, read from the
 current directory, that defines the origin of the configuration
@@ -124,10 +148,15 @@ BOOTSTRAP_COMMANDS = (
 operation for a repository """
 
 UPDATE_COMMANDS = (
-    "cd {name} && git pull && git fetch --prune && git submodule init && git submodule update && git submodule foreach git checkout master && git submodule foreach git pull",
+    "cd {name} && git pull && git fetch --prune && git submodule init && git submodule update && git submodule foreach git checkout master && git submodule foreach git -c rebase.autoStash=true -c merge.autoStash=true pull",
 )
 """ The list of commands to be used for the update
-operation for a repository """
+operation for a repository, the uncommitted changes of the
+repository are stashed around the commands (keeping the staged
+changes staged) while the submodules use the autostash of git
+(so that they never block the update), the options are set as
+configuration values as older versions of git ignore the unknown
+ones (eg: without the autostash of merges) """
 
 FILES = {
     "nt" : (
@@ -306,16 +335,57 @@ def _update(name, url, output = None):
     return _pull(name, url, output = output)
 
 def _pull(name, url, output = None):
+    # stashes the uncommitted changes of the repository so that they never
+    # block the update (eg: a pull with rebase), instead of the autostash of
+    # git that applies them back without the staged changes (index)
+    stashed = _stash(name, "bootstrap: changes during the update")
+    if stashed == None:
+        _report(
+            "Unable to stash the changes of '%s' (eg: unresolved conflicts)" % name,
+            output = output
+        )
+        return False
+
     # iterates over each of the update commands
     # and creates the "final" command value using
     # the repository values and then executes it, stopping
     # at the first command that fails
+    result = True
     for update_command in UPDATE_COMMANDS:
         command = update_command.format(name = name, url = url)
-        result = execute(command, output = output)
-        if not result == 0: return False
+        result = execute(command, output = output) == 0
+        if not result: break
 
-    return True
+    # applies the stashed changes back (whatever the result of the update),
+    # a repository whose changes conflict with the update keeps them in
+    # the stash (as git does) and is reported as a failure
+    if stashed and not _unstash(name):
+        _report(
+            "The changes of '%s' conflict with the update, they are kept in the stash" % name,
+            output = output
+        )
+        return False
+    return result
+
+def _stash(name, message):
+    # stashes the uncommitted changes (to tracked files) of the repository,
+    # returning if a stash was really created (eg: changes that are only
+    # inside of a submodule are not stashed), so that a previous stash (of
+    # the user) is never the one applied back, or unset when it fails, a
+    # repository without a status (eg: broken) is not stashed so that the
+    # operation reports the error of git itself
+    changes = _git(name, "status", "--porcelain", "--untracked-files=no")
+    if changes == None or not changes.strip(): return False
+    previous = _git(name, "rev-parse", "--quiet", "--verify", "refs/stash")
+    if not _git(name, "stash", "push", "--quiet", "--message", message, code = True) == 0: return None
+    return not _git(name, "rev-parse", "--quiet", "--verify", "refs/stash") == previous
+
+def _unstash(name):
+    # applies the stash back with the staged changes staged, falling back
+    # to applying it without them (keeping the contents) and keeping it in
+    # the stash (as git does) when it can not be applied at all
+    if _git(name, "stash", "pop", "--quiet", "--index", code = True) == 0: return True
+    return _git(name, "stash", "pop", "--quiet", code = True) == 0
 
 def _gone(name, output = None):
     # retrieves the remote and the (remote) branch of the current branch,
@@ -333,32 +403,50 @@ def _gone(name, output = None):
     result = _git(name, "ls-remote", "--exit-code", remote, reference, code = True)
     if not result == 2: return False
 
-    # a repository with changes (to tracked files) is never switched,
-    # as the changes would otherwise follow it to the other branch
-    changes = _git(name, "status", "--porcelain", "--untracked-files=no")
-    if changes == None or changes.strip():
+    # the changes of the repository (to tracked files) are stashed, with a
+    # message that names the gone branch, so that they do not follow it to
+    # the default branch while staying available (eg: git stash list), a
+    # repository that can not be stashed (eg: unresolved conflicts) is not
+    # switched as only the user can resolve it
+    branch = reference.split("/", 2)[-1]
+    stashed = _stash(name, "bootstrap: changes of %s (gone from the remote)" % branch)
+    if stashed == None:
         _report(
-            "Branch of '%s' is gone from the remote, not switching (uncommitted changes)" % name,
+            "Branch '%s' of '%s' is gone from the remote, not switching (unable to stash the changes)" %\
+            (branch, name),
             output = output
         )
         return False
 
     # switches the repository to the default branch of the remote, keeping
     # the gone branch and never overwriting local files (eg: ignored by the
-    # gone branch but tracked by the default one), which git can not restore
-    branch = reference.split("/", 2)[-1]
+    # gone branch but tracked by the default one), which git can not restore,
+    # a switch that fails applies the stashed changes back as they were (with
+    # the staged changes staged), keeping them in the stash when it fails
     default = _default(name, remote)
+    original = _git(name, "symbolic-ref", "--quiet", "--short", "HEAD")
     result = _git(name, "checkout", "--quiet", "--no-overwrite-ignore", default, code = True)
     if not result == 0:
+        # a checkout may fail after switching (eg: a failing post checkout
+        # hook), in which case the stash is kept and the update goes on
+        current = _git(name, "symbolic-ref", "--quiet", "--short", "HEAD")
+        if not current == original:
+            _report(
+                "Branch '%s' of '%s' is gone from the remote, switched to '%s' with errors (the branch is kept%s)" %\
+                (branch, name, (current or "").strip() or default, stashed and ", the changes are stashed" or ""),
+                output = output
+            )
+            return True
+        restored = not stashed or _unstash(name)
         _report(
-            "Branch '%s' of '%s' is gone from the remote, not switching to '%s' (local files would be overwritten)" %\
-            (branch, name, default),
+            "Branch '%s' of '%s' is gone from the remote, not switching to '%s' (local files would be overwritten%s)" %\
+            (branch, name, default, not restored and ", the changes are in the stash" or ""),
             output = output
         )
         return False
     _report(
-        "Branch '%s' of '%s' is gone from the remote, switching to '%s' (the branch is kept)" %\
-        (branch, name, default),
+        "Branch '%s' of '%s' is gone from the remote, switching to '%s' (the branch is kept%s)" %\
+        (branch, name, default, stashed and ", the changes are stashed" or ""),
         output = output
     )
     return True
@@ -414,15 +502,22 @@ def _fix(name, url, output = None):
 
 def _same(first, second):
     # two addresses refer to the same repository when both the host and
-    # the project match, whatever their protocol, the project is compared
+    # the project match, whatever their protocol and the name of the host
+    # (eg: bitbucket.org and ssh.bitbucket.org), the project is compared
     # case insensitively only for the hosts that are known to be case
     # insensitive (eg: github), as a plain git server may not be
     first_kind, first_host, first_project = _host(first)
     _second_kind, second_host, second_project = _host(second)
     if not first_host or not first_project: return False
-    if not first_host.lower() == second_host.lower(): return False
+    if not _canonical(first_host) == _canonical(second_host): return False
     if first_kind: return first_project.lower() == second_project.lower()
     return first_project == second_project
+
+def _canonical(host):
+    # returns the canonical (lower case) name of the host, resolving
+    # its alternative names (eg: ssh.bitbucket.org into bitbucket.org)
+    host = host.lower()
+    return ALIASES.get(host, host)
 
 def _run(method, repositories, jobs = 1):
     # in case a single job is requested runs the method for each of
@@ -597,9 +692,20 @@ def _url(service_name, url, name):
     try: url = url.format(name = name)
     except (KeyError, IndexError, ValueError):
         raise RuntimeError("Invalid url '%s' for service '%s'" % (url, service_name))
+    url = _migrate(url)
     if not URL_REGEX.match(url) or url.startswith("-"):
         raise RuntimeError("Invalid url '%s' for service '%s'" % (url, service_name))
     return url
+
+def _migrate(url):
+    # moves an SSH address (both the URL and the SCP like notations) of a
+    # host whose SSH access moved into its new name (eg: bitbucket.org into
+    # ssh.bitbucket.org), the other addresses (eg: HTTPS) are kept as they are
+    host = _host(url)[1]
+    target = MIGRATIONS.get(host.lower(), None)
+    if not target: return url
+    if "://" in url and not url.startswith("ssh://"): return url
+    return url.replace(host, target, 1)
 
 def execute(command, verbose = VERBOSE, output = None):
     # in case no output list is provided prints the command string
@@ -638,6 +744,11 @@ def _env():
     env = dict(os.environ)
     env.setdefault("GIT_TERMINAL_PROMPT", "0")
     env.setdefault("GIT_CEILING_DIRECTORIES", os.getcwd())
+
+    # sets the fallback email as the EMAIL variable, that git only uses
+    # where no email is configured (eg: a new machine) and that never
+    # overrides the identity of a repository or of one of its submodules
+    env.setdefault("EMAIL", FALLBACK_EMAIL)
     return env
 
 def download(origin = None, verbose = VERBOSE):
@@ -799,7 +910,7 @@ def _host(address):
 
     # determines the kind of the host from its name, an unknown
     # kind means that only the git retrieval is possible
-    if host.lower() == "github.com": kind = "github"
+    if _canonical(host) == "github.com": kind = "github"
     elif "gitlab" in host.lower(): kind = "gitlab"
     else: kind = None
 
