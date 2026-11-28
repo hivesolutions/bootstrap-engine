@@ -447,6 +447,49 @@ class BootstrapTest(unittest.TestCase):
         self.assertEqual(self._current("hello"), "feat/merged")
         self.assertEqual(_read(os.path.join("hello", "README.md")), b"work in progress")
 
+    def test_update_gone_default(self):
+        # the default branch is resolved from the remote itself, as the local
+        # head of the remote is not refreshed when the default branch of the
+        # remote changes (eg: from master to main)
+        url = self._remotes(["hello"])
+        remote = os.path.join(self.path, "remotes", "hello")
+        bootstrap.update(dict(services = dict(local = dict(url = url, repositories = ["hello"]))))
+        self._branch("hello", "feat/merged")
+        _git(remote, "branch", "-D", "feat/merged")
+        _git(remote, "branch", "-m", "master", "main")
+        _commit(remote, { "CHANGES.md" : b"changes" })
+
+        output = []
+        result = bootstrap._update("hello", url.replace("{name}", "hello"), output = output)
+        self.assertEqual(result, True, "\n".join(output))
+        self.assertEqual(self._current("hello"), "main")
+        self.assertEqual(_read(os.path.join("hello", "CHANGES.md")), b"changes")
+
+    def test_update_gone_ignored(self):
+        # a local file that the gone branch ignores but the default branch
+        # tracks is never overwritten by the switch (git can not restore it),
+        # the repository stays on the gone branch and the update fails
+        url = self._remotes(["hello"])
+        remote = os.path.join(self.path, "remotes", "hello")
+        _commit(remote, { "settings.ini" : b"default" })
+        bootstrap.update(dict(services = dict(local = dict(url = url, repositories = ["hello"]))))
+        _git("hello", "checkout", "--quiet", "-b", "feat/merged")
+        _git("hello", "rm", "--quiet", "settings.ini")
+        _commit("hello", { ".gitignore" : b"settings.ini\n" })
+        _git("hello", "push", "--quiet", "--set-upstream", "origin", "feat/merged")
+        _write(os.path.join("hello", "settings.ini"), b"local secrets")
+        _git(remote, "branch", "-D", "feat/merged")
+
+        output = []
+        result = bootstrap._update("hello", url.replace("{name}", "hello"), output = output)
+        self.assertEqual(result, False)
+        self.assertIn(
+            "Branch 'feat/merged' of 'hello' is gone from the remote, not switching to 'master' (local files would be overwritten)",
+            output
+        )
+        self.assertEqual(self._current("hello"), "feat/merged")
+        self.assertEqual(_read(os.path.join("hello", "settings.ini")), b"local secrets")
+
     def test_update_local_branch(self):
         # a branch that was never pushed (no upstream) is not a gone one,
         # its update fails and the repository stays on that branch
@@ -475,6 +518,23 @@ class BootstrapTest(unittest.TestCase):
         self.assertEqual(result, True)
         self.assertEqual(os.path.exists("pwned"), False)
         self.assertEqual(os.path.exists(os.path.join("hello", "pwned")), False)
+
+    def test_default(self):
+        # the default branch comes from the remote, when it can not be reached
+        # from the local head of the remote and then from the master branch
+        url = self._remotes(["hello"])
+        remote = os.path.join(self.path, "remotes", "hello")
+        bootstrap.update(dict(services = dict(local = dict(url = url, repositories = ["hello"]))))
+        _git(remote, "branch", "-m", "master", "main")
+        self.assertEqual(bootstrap._default("hello", "origin"), "main")
+
+        _git("hello", "remote", "set-url", "origin", _address(os.path.join(self.path, "missing")))
+        self.assertEqual(bootstrap._default("hello", "origin"), "master")
+
+        _git("hello", "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+        self.assertEqual(bootstrap._default("hello", "origin"), "master")
+        _git("hello", "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop")
+        self.assertEqual(bootstrap._default("hello", "origin"), "develop")
 
     def test_missing(self):
         self.assertEqual(bootstrap._missing("nothing"), True)
@@ -548,6 +608,15 @@ class BootstrapTest(unittest.TestCase):
             "https://gitlab.example.com/owner/hello.git", "git@github.com:owner/hello.git"
         ), False)
         self.assertEqual(bootstrap._same("", "git@github.com:owner/hello.git"), False)
+
+        # the projects of a plain git server (that may be case sensitive)
+        # are compared with their case, the host is never case sensitive
+        self.assertEqual(bootstrap._same(
+            "ssh://git@git.example.com/srv/Repo.git", "git@git.example.com:/srv/repo.git"
+        ), False)
+        self.assertEqual(bootstrap._same(
+            "ssh://git@Git.Example.com/srv/repo.git", "git@git.example.com:/srv/repo.git"
+        ), True)
 
     def test_update_parallel_case(self):
         # a repository listed with names that only differ in case is handled
@@ -1340,6 +1409,14 @@ class BootstrapTest(unittest.TestCase):
         self.assertEqual(
             bootstrap._host("https://user@gitlab.example.com/group/sub/bootstrap/"),
             ("gitlab", "gitlab.example.com", "group/sub/bootstrap")
+        )
+        self.assertEqual(
+            bootstrap._host("https://GitHub.com/Owner/Bootstrap.git"),
+            ("github", "GitHub.com", "Owner/Bootstrap")
+        )
+        self.assertEqual(
+            bootstrap._host("git@GitLab.example.com:group/bootstrap.git"),
+            ("gitlab", "GitLab.example.com", "group/bootstrap")
         )
         self.assertEqual(
             bootstrap._host("git@bitbucket.org:owner/bootstrap.git"),

@@ -334,16 +334,38 @@ def _gone(name, output = None):
         )
         return False
 
-    # switches the repository to the default branch of the remote, the
-    # one of its head (eg: origin/master), keeping the gone branch
-    default = _git(name, "symbolic-ref", "--short", "refs/remotes/%s/HEAD" % remote)
-    default = default and default.strip().split("/", 1)[-1] or "master"
+    # switches the repository to the default branch of the remote, keeping
+    # the gone branch and never overwriting local files (eg: ignored by the
+    # gone branch but tracked by the default one), which git can not restore
+    branch = reference.split("/", 2)[-1]
+    default = _default(name, remote)
+    result = _git(name, "checkout", "--quiet", "--no-overwrite-ignore", default, code = True)
+    if not result == 0:
+        _report(
+            "Branch '%s' of '%s' is gone from the remote, not switching to '%s' (local files would be overwritten)" %\
+            (branch, name, default),
+            output = output
+        )
+        return False
     _report(
         "Branch '%s' of '%s' is gone from the remote, switching to '%s' (the branch is kept)" %\
-        (reference.split("/", 2)[-1], name, default),
+        (branch, name, default),
         output = output
     )
-    return _git(name, "checkout", "--quiet", default, code = True) == 0
+    return True
+
+def _default(name, remote):
+    # resolves the default branch from the current head of the remote, as
+    # the local one (eg: origin/HEAD) is not refreshed when the default
+    # branch of the remote changes (eg: from master to main)
+    result = _git(name, "ls-remote", "--symref", remote, "HEAD") or ""
+    for line in result.splitlines():
+        if line.startswith("ref: refs/heads/"): return line[16:].split("\t")[0]
+
+    # falls back to the (local) head of the remote and then to the
+    # master branch, the historical default branch
+    result = _git(name, "symbolic-ref", "--short", "refs/remotes/%s/HEAD" % remote)
+    return result and result.strip().split("/", 1)[-1] or "master"
 
 def _git(name, *args, **kwargs):
     # runs git for the repository without a shell (the arguments are never
@@ -383,12 +405,15 @@ def _fix(name, url, output = None):
 
 def _same(first, second):
     # two addresses refer to the same repository when both the host and
-    # the project match (case insensitive), whatever their protocol
-    first_host, first_project = _host(first)[1:]
-    second_host, second_project = _host(second)[1:]
+    # the project match, whatever their protocol, the project is compared
+    # case insensitively only for the hosts that are known to be case
+    # insensitive (eg: github), as a plain git server may not be
+    first_kind, first_host, first_project = _host(first)
+    _second_kind, second_host, second_project = _host(second)
     if not first_host or not first_project: return False
-    return first_host.lower() == second_host.lower() and\
-        first_project.lower() == second_project.lower()
+    if not first_host.lower() == second_host.lower(): return False
+    if first_kind: return first_project.lower() == second_project.lower()
+    return first_project == second_project
 
 def _run(method, repositories, jobs = 1):
     # in case a single job is requested runs the method for each of
@@ -765,8 +790,8 @@ def _host(address):
 
     # determines the kind of the host from its name, an unknown
     # kind means that only the git retrieval is possible
-    if host == "github.com": kind = "github"
-    elif "gitlab" in host: kind = "gitlab"
+    if host.lower() == "github.com": kind = "github"
+    elif "gitlab" in host.lower(): kind = "gitlab"
     else: kind = None
 
     return kind, host, project
