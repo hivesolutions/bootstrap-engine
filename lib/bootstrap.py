@@ -37,6 +37,7 @@ import shutil
 import tempfile
 import threading
 import subprocess
+import collections
 
 import urllib #@UnusedImport
 
@@ -75,12 +76,14 @@ MAX_JOBS = 32
 or updated at the same time, bounding the number of concurrent
 git processes (and connections to the hosts) """
 
-NAME_REGEX = re.compile(r"^[\w.-]+$")
+NAME_REGEX = re.compile(r"^[\w.-]+\Z")
 """ The regular expression that the names of the repositories
 must match, as they are used in shell commands no shell special
-characters (eg: spaces, quotes or semicolons) are allowed """
+characters (eg: spaces, quotes or semicolons) are allowed, the end
+is matched with the absolute anchor, as the dollar one also matches
+before a final newline (that the shell takes as a new command) """
 
-URL_REGEX = re.compile(r"^[\w@:/.~+-]+$")
+URL_REGEX = re.compile(r"^[\w@:/.~+-]+\Z")
 """ The regular expression that the clone URLs of the repositories
 must match, as they are used in shell commands no shell special
 characters (eg: spaces, quotes or semicolons) are allowed """
@@ -199,10 +202,16 @@ def _parse(data, name):
     # parses the data as JSON, raising an error for both invalid
     # JSON and for JSON that is not an object (configuration), the
     # BOM (as added by some windows editors) is ignored if present
-    try: config = json.loads(data.decode("utf-8-sig"))
+    # and the order of the file is kept (on every python version)
+    # as the first of the repositories listed twice is the one kept
+    try:
+        config = json.loads(
+            data.decode("utf-8-sig"),
+            object_pairs_hook = collections.OrderedDict
+        )
     except ValueError as exception:
         raise RuntimeError("Invalid configuration '%s' (%s)" % (name, exception))
-    if not type(config) == dict:
+    if not isinstance(config, dict):
         raise RuntimeError("Invalid configuration '%s' (not an object)" % name)
     return config
 
@@ -560,7 +569,7 @@ def _repositories(config, minimal = False):
     repositories = []
     visited = set()
     services = config.get("services", {})
-    if not type(services) == dict: raise RuntimeError("Invalid services (not an object)")
+    if not isinstance(services, dict): raise RuntimeError("Invalid services (not an object)")
     for service_name, service in services.items():
         if not service.get("active", True): continue
         url = service.get("url", None)

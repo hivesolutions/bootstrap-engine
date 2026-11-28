@@ -97,6 +97,13 @@ class BootstrapTest(unittest.TestCase):
         _write("bootstrap.json", b"\xef\xbb\xbf{\"origin\" : \"origin\"}")
         self.assertEqual(bootstrap.load(), dict(origin = "origin"))
 
+    def test_load_order(self):
+        # the order of the file is kept on every python version (older ones
+        # have unordered dictionaries), as the first of the repositories
+        # listed twice (eg: under two services) is the one that is kept
+        _write("bootstrap.json", b"{\"services\" : {\"zeta\" : {}, \"alpha\" : {}, \"mu\" : {}, \"beta\" : {}}}")
+        self.assertEqual(list(bootstrap.load()["services"].keys()), ["zeta", "alpha", "mu", "beta"])
+
     def test_load_missing(self):
         # the error of a missing configuration explains how to
         # create it, as that's what a new directory needs
@@ -243,6 +250,26 @@ class BootstrapTest(unittest.TestCase):
         )))
         self.assertRaises(RuntimeError, bootstrap.bootstrap, config)
         self.assertEqual(os.listdir("."), [])
+
+    def test_bootstrap_crafted_newline(self):
+        if os.name == "nt": self.skipTest("Skipping test: shell script probe is posix only")
+        if mock == None: self.skipTest("Skipping test: mock unavailable")
+
+        # a name with a trailing newline (allowed by a regular expression that
+        # ends with $) would make the shell run the name as a command of its
+        # own, which is verified with a probe command that creates a marker
+        tools = os.path.join(self.path, "tools")
+        _write(os.path.join(tools, "bootstrapprobe"), b"#!/bin/sh\ntouch bootstrap-pwned\n")
+        os.chmod(os.path.join(tools, "bootstrapprobe"), 0o755)
+        config = dict(jobs = 1, services = dict(local = dict(
+            url = _address(os.path.join(self.path, "missing")) + "/{name}",
+            repositories = ["bootstrapprobe\n"]
+        )))
+
+        path = tools + os.pathsep + os.environ.get("PATH", "")
+        with mock.patch.dict(os.environ, dict(PATH = path)):
+            self.assertRaises(RuntimeError, bootstrap.bootstrap, config)
+        self.assertEqual(os.path.exists("bootstrap-pwned"), False)
 
     def test_update(self):
         if mock == None: self.skipTest("Skipping test: mock unavailable")
@@ -623,10 +650,11 @@ class BootstrapTest(unittest.TestCase):
         # once (on every system), as windows and macos would clone both into
         # the same directory at the same time
         url = self._remotes(["first", "second"])
-        config = dict(jobs = 4, services = dict(
-            local = dict(url = url, repositories = ["first", "second"]),
-            mirror = dict(url = url, repositories = ["First", "SECOND"])
-        ))
+        config = bootstrap._parse(json.dumps(url).join((
+            "{\"jobs\" : 4, \"services\" : {\"local\" : {\"url\" : ",
+            ", \"repositories\" : [\"first\", \"second\"]}, \"mirror\" : {\"url\" : ",
+            ", \"repositories\" : [\"First\", \"SECOND\"]}}}"
+        )).encode("utf-8"), "bootstrap.json")
 
         failures = bootstrap.update(config)
         self.assertEqual(failures, [])
@@ -970,7 +998,8 @@ class BootstrapTest(unittest.TestCase):
         url = "git@github.com:owner/{name}.git"
         for name in (
             "x; touch pwned", "$(touch pwned)", "`touch pwned`", "a b", "a|b",
-            "a&b", "a>b", "-x", "--upload-pack=x", ".", "..", "", 5, None
+            "a&b", "a>b", "-x", "--upload-pack=x", ".", "..", "", 5, None,
+            "id\n", "hello\n", "hello\r", "a\nid"
         ):
             self.assertRaises(RuntimeError, bootstrap._url, "github", url, name)
 
@@ -981,7 +1010,9 @@ class BootstrapTest(unittest.TestCase):
             "-upload/{name}",
             "git@github.com:{other}/{name}.git",
             "git@github.com:{0}/{name}.git",
-            "git@github.com:owner/{name"
+            "git@github.com:owner/{name",
+            "git@github.com:owner/{name}.git\n",
+            "file:///nonexistent/{name}\n"
         ):
             self.assertRaises(RuntimeError, bootstrap._url, "github", url, "hello")
 
