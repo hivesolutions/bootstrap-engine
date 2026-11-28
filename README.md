@@ -38,7 +38,16 @@ The `bootstrap.sh` and `update.sh` scripts (`bootstrap.bat` and `update.bat` und
 
 In case any of the repositories fails to be cloned or updated the scripts list the ones that failed and exit with an error.
 
-The repositories are cloned and updated 8 at a time (in parallel), with the output of each one of them printed at once when it finishes, and the first repository of each host runs before the others so that a prompt (eg: an unknown SSH host key) is answered only once. Set the `BOOTSTRAP_JOBS` variable (or the `jobs` value of the configuration) to change the number of repositories at a time, eg: `BOOTSTRAP_JOBS=1 ./update.sh` runs them one at a time, as needed for SSH keys that ask for a passphrase without an SSH agent.
+The repositories are cloned and updated 8 at a time (in parallel), with the output of each one of them printed at once when it finishes, and each host is probed once (`git ls-remote`) before them so that a prompt (eg: an unknown SSH host key) is answered only once. Set the `BOOTSTRAP_JOBS` variable (or the `jobs` value of the configuration) to change the number of repositories at a time, eg: `BOOTSTRAP_JOBS=1 ./update.sh` runs them one at a time, as needed for SSH keys that ask for a passphrase without an SSH agent.
+
+## Fixes
+
+The update fixes the common problems that would otherwise make a repository fail (or block the whole update):
+
+* An origin that points to the repository using another address (eg: cloned using HTTPS, with a credential helper that is now broken) is changed to the address of the configuration (SSH), an origin that points to another repository (eg: a fork) is left as it is
+* A branch that is gone from the remote (eg: deleted when its pull request was merged) is switched to the default branch of the remote and updated, as long as there are no uncommitted changes, the gone branch is kept
+* An empty directory is cloned into, while a directory that is not a git repository is reported and no command is run inside of it (git never looks above the current directory)
+* git never prompts for credentials (`GIT_TERMINAL_PROMPT=0`), so a missing credential fails the repository instead of blocking the update
 
 ## Configuration
 

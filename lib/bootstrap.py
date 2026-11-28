@@ -224,10 +224,11 @@ def bootstrap(config, minimal = False):
     """
 
     # filters the repositories of the configuration keeping only
-    # the ones that do not exist yet, as only those are cloned
+    # the ones that do not exist yet (or that have an empty
+    # directory), as only those are cloned
     repositories = [
         (name, url) for name, url in _repositories(config, minimal = minimal)\
-        if not os.path.exists(name)
+        if _missing(name)
     ]
 
     # executes the commands for the bootstrap operation on each of
@@ -271,11 +272,31 @@ def update(config, minimal = False):
     return _run(_update, repositories, _jobs(config))
 
 def _update(name, url, output = None):
-    # in case the repository does not exist yet it's
-    # bootstrapped (cloned) instead of updated
-    exists = os.path.exists(name)
-    if not exists: return _bootstrap(name, url, output = output)
+    # in case the repository does not exist yet (or its directory
+    # is empty) it's bootstrapped (cloned) instead of updated
+    if _missing(name): return _bootstrap(name, url, output = output)
 
+    # a directory that is not a git repository is refused, as running
+    # git inside of it would target the repository (if any) above it
+    if not os.path.exists(os.path.join(name, ".git")):
+        _report(
+            "Not a git repository '%s', move it away so that it's cloned again" % name,
+            output = output
+        )
+        return False
+
+    # fixes the origin of the repository (eg: cloned using HTTPS) so
+    # that the update uses the access of the configuration (SSH)
+    if not _fix(name, url, output = output): return False
+
+    # updates the repository and in case it fails because its branch
+    # is gone from the remote (eg: deleted when its pull request was
+    # merged) switches it to the default branch and updates it again
+    if _pull(name, url, output = output): return True
+    if not _gone(name, output = output): return False
+    return _pull(name, url, output = output)
+
+def _pull(name, url, output = None):
     # iterates over each of the update commands
     # and creates the "final" command value using
     # the repository values and then executes it, stopping
@@ -287,6 +308,88 @@ def _update(name, url, output = None):
 
     return True
 
+def _gone(name, output = None):
+    # retrieves the remote and the (remote) branch of the current branch,
+    # a branch without an upstream (eg: never pushed) is not a gone one,
+    # the commands are run without a shell as the names of the branches
+    # come from the repository (and may hold shell special characters)
+    result = _git(name, "for-each-ref", "--format=%(HEAD)%(upstream:remotename) %(upstream:remoteref)", "refs/heads")
+    if result == None: return False
+    current = [line[1:].split(" ") for line in result.splitlines() if line.startswith("*")]
+    if not current or not current[0][0] or len(current[0]) < 2: return False
+    remote, reference = current[0][0], current[0][1]
+
+    # verifies that the branch is really gone from the remote, as the
+    # update may have failed for another reason (eg: no network)
+    result = _git(name, "ls-remote", "--exit-code", remote, reference, code = True)
+    if not result == 2: return False
+
+    # a repository with changes (to tracked files) is never switched,
+    # as the changes would otherwise follow it to the other branch
+    changes = _git(name, "status", "--porcelain", "--untracked-files=no")
+    if changes == None or changes.strip():
+        _report(
+            "Branch of '%s' is gone from the remote, not switching (uncommitted changes)" % name,
+            output = output
+        )
+        return False
+
+    # switches the repository to the default branch of the remote, the
+    # one of its head (eg: origin/master), keeping the gone branch
+    default = _git(name, "symbolic-ref", "--short", "refs/remotes/%s/HEAD" % remote)
+    default = default and default.strip().split("/", 1)[-1] or "master"
+    _report(
+        "Branch '%s' of '%s' is gone from the remote, switching to '%s' (the branch is kept)" %\
+        (reference.split("/", 2)[-1], name, default),
+        output = output
+    )
+    return _git(name, "checkout", "--quiet", default, code = True) == 0
+
+def _git(name, *args, **kwargs):
+    # runs git for the repository without a shell (the arguments are never
+    # interpreted), returning its output or its exit code, a failure in
+    # the first case is returned as an invalid (unset) output
+    code = kwargs.get("code", False)
+    process = subprocess.Popen(
+        ["git", "-C", name] + list(args),
+        stdout = subprocess.PIPE,
+        stderr = subprocess.PIPE,
+        close_fds = not os.name == "nt",
+        env = _env()
+    )
+    stdout = process.communicate()[0]
+    if code: return process.returncode
+    if not process.returncode == 0: return None
+    return stdout.decode("utf-8", "replace")
+
+def _missing(name):
+    # a repository is missing when its directory does not exist or
+    # when it's empty (eg: created by hand), as git clones into it
+    if not os.path.exists(name): return True
+    return os.path.isdir(name) and not os.listdir(name)
+
+def _fix(name, url, output = None):
+    # retrieves the address of the origin of the repository, in case it
+    # points to the repository of the configuration using another address
+    # (eg: HTTPS instead of SSH) it's changed to the configured one, so that
+    # its credentials (eg: a broken helper) are no longer used, an origin
+    # for another repository (eg: a fork) is left as it is
+    current = _git(name, "config", "--get", "remote.origin.url")
+    if current == None: return True
+    current = current.strip()
+    if current == url or not _same(current, url): return True
+    command = "git -C %s remote set-url origin %s" % (name, url)
+    return execute(command, output = output) == 0
+
+def _same(first, second):
+    # two addresses refer to the same repository when both the host and
+    # the project match (case insensitive), whatever their protocol
+    first_host, first_project = _host(first)[1:]
+    second_host, second_project = _host(second)[1:]
+    if not first_host or not first_project: return False
+    return first_host.lower() == second_host.lower() and\
+        first_project.lower() == second_project.lower()
+
 def _run(method, repositories, jobs = 1):
     # in case a single job is requested runs the method for each of
     # the repositories sequentially, streaming the output of the
@@ -294,16 +397,15 @@ def _run(method, repositories, jobs = 1):
     if jobs <= 1:
         return [name for name, url in repositories if not _call(method, name, url)]
 
-    # separates the first repository of each of the hosts, that runs
-    # before the others (and sequentially) so that an interaction with
-    # the terminal (eg: an unknown SSH host key) happens once per host
+    # probes each of the hosts once (and sequentially) before the parallel
+    # execution, so that an interaction with the terminal (eg: confirming
+    # an unknown SSH host key) happens once per host and not once per job
     hosts = set()
-    first, rest = [], []
     for name, url in repositories:
         host = _host(url)[1]
-        if host in hosts: rest.append((name, url))
-        else: first.append((name, url))
+        if host in hosts: continue
         hosts.add(host)
+        _probe(url)
 
     # starts the structures that are shared by the worker threads
     # (under the lock) to pick the next repository and to report
@@ -313,16 +415,11 @@ def _run(method, repositories, jobs = 1):
     failures = set()
     total = len(repositories)
 
-    for name, url in first:
-        state["count"] += 1
-        print("[%d/%d] %s" % (state["count"], total, name))
-        if not _call(method, name, url): failures.add(name)
-
     def worker():
         while True:
             with lock:
-                if state["index"] == len(rest): return
-                name, url = rest[state["index"]]
+                if state["index"] == total: return
+                name, url = repositories[state["index"]]
                 state["index"] += 1
 
             # runs the method capturing its output, that is printed at
@@ -338,7 +435,7 @@ def _run(method, repositories, jobs = 1):
                 sys.stdout.flush()
                 if not result: failures.add(name)
 
-    threads = [threading.Thread(target = worker) for _index in range(min(jobs, len(rest)))]
+    threads = [threading.Thread(target = worker) for _index in range(min(jobs, total))]
     for thread in threads:
         thread.daemon = True
         thread.start()
@@ -352,16 +449,35 @@ def _run(method, repositories, jobs = 1):
     # order of the configuration (not the one of completion)
     return [name for name, _url in repositories if name in failures]
 
+def _probe(url):
+    # lists the head reference of the repository discarding the output,
+    # with the terminal still available for any prompt (eg: an unknown
+    # SSH host key), a failure is ignored as the operation reports it
+    devnull = open(os.devnull, "wb")
+    try:
+        return subprocess.call(
+            "git ls-remote --quiet %s HEAD" % url,
+            stdout = devnull,
+            shell = True,
+            env = _env()
+        )
+    finally:
+        devnull.close()
+
 def _call(method, name, url, output = None):
     # calls the method for the repository converting an unexpected
     # error into a failure (with its message), so that the remaining
     # repositories are still processed (eg: by the other threads)
     try: return method(name, url, output = output)
     except Exception as exception:
-        message = "Error for '%s' (%s)" % (name, exception)
-        if output == None: print(message)
-        else: output.append(message)
+        _report("Error for '%s' (%s)" % (name, exception), output = output)
         return False
+
+def _report(message, output = None):
+    # prints the message or keeps it in the output (list) when
+    # the output is being captured (parallel execution)
+    if output == None: print(message)
+    else: output.append(message)
 
 def _jobs(config):
     # retrieves the number of jobs from the environment, the configuration
@@ -426,7 +542,7 @@ def execute(command, verbose = VERBOSE, output = None):
     if output == None:
         if verbose: print(command)
         sys.stdout.flush()
-        return subprocess.call(command, shell = True)
+        return subprocess.call(command, shell = True, env = _env())
 
     # otherwise runs the command capturing its (merged) output into
     # the list, so that it is printed at once (parallel execution),
@@ -438,12 +554,24 @@ def execute(command, verbose = VERBOSE, output = None):
         stdout = subprocess.PIPE,
         stderr = subprocess.STDOUT,
         close_fds = not os.name == "nt",
-        shell = True
+        shell = True,
+        env = _env()
     )
     data = process.communicate()[0]
     data = data.decode("utf-8", "replace").rstrip()
     if data: output.append(data)
     return process.returncode
+
+def _env():
+    # builds the environment of the commands, in which git never prompts
+    # for credentials (eg: a broken credential helper of an HTTPS origin)
+    # as such a prompt blocks the operation, unless explicitly enabled, and
+    # never looks for a repository above the current directory, so that a
+    # broken repository never makes git target the one above it
+    env = dict(os.environ)
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    env.setdefault("GIT_CEILING_DIRECTORIES", os.getcwd())
+    return env
 
 def download(origin = None, verbose = VERBOSE):
     """
@@ -638,7 +766,8 @@ def _capture(command):
         command,
         stdout = subprocess.PIPE,
         stderr = subprocess.PIPE,
-        shell = True
+        shell = True,
+        env = _env()
     )
     stdout, stderr = process.communicate()
     if process.returncode == 0: return stdout

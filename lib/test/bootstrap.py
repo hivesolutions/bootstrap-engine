@@ -128,7 +128,7 @@ class BootstrapTest(unittest.TestCase):
 
         # creates the directory of a repository that already exists,
         # which must be left alone by the bootstrap operation
-        os.mkdir("existing")
+        os.makedirs(os.path.join("existing", ".git"))
 
         config = dict(
             jobs = 1,
@@ -249,7 +249,7 @@ class BootstrapTest(unittest.TestCase):
 
         # an existing repository is updated (pulled) while a missing
         # one is bootstrapped (cloned) without being pulled afterwards
-        os.mkdir("existing")
+        os.makedirs(os.path.join("existing", ".git"))
 
         config = dict(
             jobs = 1,
@@ -277,7 +277,7 @@ class BootstrapTest(unittest.TestCase):
 
         # both a failed pull of an existing repository and a failed
         # clone of a missing one are reported as failures
-        os.mkdir("existing")
+        os.makedirs(os.path.join("existing", ".git"))
 
         config = dict(
             jobs = 1,
@@ -366,6 +366,189 @@ class BootstrapTest(unittest.TestCase):
             self.assertEqual(failures, [])
         self.assertEqual(len(bootstrap._repositories(config)), 3)
 
+    def test_update_not_repository(self):
+        if mock == None: self.skipTest("Skipping test: mock unavailable")
+
+        # a directory that is not a repository is reported and no command
+        # is run inside of it (git would target the repository above it)
+        _write(os.path.join("plain", "notes.txt"), b"notes")
+        config = dict(jobs = 1, services = dict(github = dict(
+            url = "git@github.com:owner/{name}.git", repositories = ["plain"]
+        )))
+
+        with mock.patch.object(bootstrap, "execute") as execute,\
+            mock.patch("builtins.print") as _print:
+            failures = bootstrap.update(config)
+        self.assertEqual(failures, ["plain"])
+        execute.assert_not_called()
+        self.assertIn("Not a git repository 'plain'", _print.call_args[0][0])
+        self.assertEqual(os.listdir("plain"), ["notes.txt"])
+
+    def test_update_empty(self):
+        # an empty directory (eg: created by hand) is cloned into, as
+        # if the repository did not exist at all
+        url = self._remotes(["hello"])
+        os.mkdir("hello")
+        config = dict(services = dict(local = dict(url = url, repositories = ["hello"])))
+
+        failures = bootstrap.update(config)
+        self.assertEqual(failures, [])
+        self.assertEqual(_read(os.path.join("hello", "README.md")), b"hello")
+
+    def test_update_broken(self):
+        # a broken repository (eg: an empty .git) inside of a workspace that
+        # is itself a repository fails, instead of git updating the workspace
+        _git(self.workspace, "init", "--quiet")
+        os.makedirs(os.path.join("broken", ".git"))
+        _write(os.path.join("broken", "notes.txt"), b"notes")
+
+        output = []
+        result = bootstrap._update("broken", "git@github.com:owner/broken.git", output = output)
+        self.assertEqual(result, False)
+        self.assertIn("not a git repository", "\n".join(output).lower())
+
+    def test_update_gone(self):
+        # a repository on a branch that is gone from the remote (eg: deleted
+        # when its pull request was merged) is switched to the default branch
+        # and updated, keeping the gone branch (and its commits) locally
+        url = self._remotes(["hello"])
+        remote = os.path.join(self.path, "remotes", "hello")
+        config = dict(services = dict(local = dict(url = url, repositories = ["hello"])))
+        bootstrap.update(config)
+        self._branch("hello", "feat/merged")
+        _git(remote, "branch", "-D", "feat/merged")
+        _commit(remote, { "CHANGES.md" : b"changes" })
+
+        output = []
+        result = bootstrap._update("hello", url.replace("{name}", "hello"), output = output)
+        self.assertEqual(result, True, "\n".join(output))
+        self.assertIn(
+            "Branch 'feat/merged' of 'hello' is gone from the remote, switching to 'master' (the branch is kept)",
+            output
+        )
+        self.assertEqual(self._current("hello"), "master")
+        self.assertEqual(_read(os.path.join("hello", "CHANGES.md")), b"changes")
+        self.assertEqual(_git_output("hello", "branch", "--list", "feat/merged").strip(), "feat/merged")
+
+    def test_update_gone_changes(self):
+        # a repository on a gone branch with uncommitted changes is never
+        # switched (the changes stay where they are) and fails the update
+        url = self._remotes(["hello"])
+        remote = os.path.join(self.path, "remotes", "hello")
+        bootstrap.update(dict(services = dict(local = dict(url = url, repositories = ["hello"]))))
+        self._branch("hello", "feat/merged")
+        _git(remote, "branch", "-D", "feat/merged")
+        _write(os.path.join("hello", "README.md"), b"work in progress")
+
+        output = []
+        result = bootstrap._update("hello", url.replace("{name}", "hello"), output = output)
+        self.assertEqual(result, False)
+        self.assertIn("Branch of 'hello' is gone from the remote, not switching (uncommitted changes)", output)
+        self.assertEqual(self._current("hello"), "feat/merged")
+        self.assertEqual(_read(os.path.join("hello", "README.md")), b"work in progress")
+
+    def test_update_local_branch(self):
+        # a branch that was never pushed (no upstream) is not a gone one,
+        # its update fails and the repository stays on that branch
+        url = self._remotes(["hello"])
+        bootstrap.update(dict(services = dict(local = dict(url = url, repositories = ["hello"]))))
+        _git("hello", "checkout", "--quiet", "-b", "local/work")
+
+        output = []
+        result = bootstrap._update("hello", url.replace("{name}", "hello"), output = output)
+        self.assertEqual(result, False)
+        self.assertEqual(self._current("hello"), "local/work")
+        self.assertEqual([line for line in output if line.startswith("Branch")], [])
+
+    def test_gone_crafted(self):
+        if mock == None: self.skipTest("Skipping test: mock unavailable")
+
+        # a crafted branch name (with shell special characters) is passed
+        # to git as an argument and never run by a shell
+        url = self._remotes(["hello"])
+        remote = os.path.join(self.path, "remotes", "hello")
+        bootstrap.update(dict(services = dict(local = dict(url = url, repositories = ["hello"]))))
+        self._branch("hello", "x;touch${IFS}pwned")
+        _git(remote, "branch", "-D", "x;touch${IFS}pwned")
+
+        result = bootstrap._gone("hello", output = [])
+        self.assertEqual(result, True)
+        self.assertEqual(os.path.exists("pwned"), False)
+        self.assertEqual(os.path.exists(os.path.join("hello", "pwned")), False)
+
+    def test_missing(self):
+        self.assertEqual(bootstrap._missing("nothing"), True)
+        os.mkdir("empty")
+        self.assertEqual(bootstrap._missing("empty"), True)
+        _write(os.path.join("full", "README.md"), b"full")
+        self.assertEqual(bootstrap._missing("full"), False)
+        _write("file", b"file")
+        self.assertEqual(bootstrap._missing("file"), False)
+
+    def test_fix(self):
+        # a repository cloned using HTTPS (eg: whose credential helper is now
+        # broken) has its origin changed to the (SSH) address of the configuration
+        url = self._remotes(["hello"])
+        bootstrap.bootstrap(dict(services = dict(local = dict(url = url, repositories = ["hello"]))))
+        _git("hello", "remote", "set-url", "origin", "https://github.com/Owner/Hello.git")
+
+        output = []
+        result = bootstrap._fix("hello", "git@github.com:owner/hello.git", output = output)
+        self.assertEqual(result, True)
+        self.assertEqual(output, ["git -C hello remote set-url origin git@github.com:owner/hello.git"])
+        self.assertEqual(self._origin("hello"), "git@github.com:owner/hello.git")
+
+    def test_fix_others(self):
+        if mock == None: self.skipTest("Skipping test: mock unavailable")
+
+        url = self._remotes(["hello"])
+        bootstrap.bootstrap(dict(services = dict(local = dict(url = url, repositories = ["hello"]))))
+
+        # an origin for another repository (eg: a fork) is left as it is
+        _git("hello", "remote", "set-url", "origin", "https://github.com/fork/hello.git")
+        self.assertEqual(bootstrap._fix("hello", "git@github.com:owner/hello.git", output = []), True)
+        self.assertEqual(self._origin("hello"), "https://github.com/fork/hello.git")
+
+        # the same address requires no change (and no command at all)
+        _git("hello", "remote", "set-url", "origin", "git@github.com:owner/hello.git")
+        with mock.patch.object(bootstrap, "execute") as execute:
+            self.assertEqual(bootstrap._fix("hello", "git@github.com:owner/hello.git"), True)
+        execute.assert_not_called()
+
+        # an HTTPS address with credentials (eg: a token) and the one of a
+        # self hosted gitlab (with another port) are both fixed, removing
+        # the credentials from the configuration of the repository
+        _git("hello", "remote", "set-url", "origin", "https://user:secret@github.com/owner/hello")
+        self.assertEqual(bootstrap._fix("hello", "git@github.com:owner/hello.git", output = []), True)
+        self.assertEqual(self._origin("hello"), "git@github.com:owner/hello.git")
+
+        _git("hello", "remote", "set-url", "origin", "https://gitlab.example.com/group/hello.git")
+        address = "ssh://git@gitlab.example.com:2222/group/hello.git"
+        self.assertEqual(bootstrap._fix("hello", address, output = []), True)
+        self.assertEqual(self._origin("hello"), address)
+
+        # a repository without an origin is left as it is
+        _git("hello", "remote", "remove", "origin")
+        self.assertEqual(bootstrap._fix("hello", "git@github.com:owner/hello.git", output = []), True)
+
+    def test_same(self):
+        self.assertEqual(bootstrap._same(
+            "https://github.com/owner/hello.git", "git@github.com:owner/hello.git"
+        ), True)
+        self.assertEqual(bootstrap._same(
+            "https://GitHub.com/Owner/Hello", "git@github.com:owner/hello.git"
+        ), True)
+        self.assertEqual(bootstrap._same(
+            "https://gitlab.example.com/group/hello.git", "ssh://git@gitlab.example.com:2222/group/hello.git"
+        ), True)
+        self.assertEqual(bootstrap._same(
+            "https://github.com/fork/hello.git", "git@github.com:owner/hello.git"
+        ), False)
+        self.assertEqual(bootstrap._same(
+            "https://gitlab.example.com/owner/hello.git", "git@github.com:owner/hello.git"
+        ), False)
+        self.assertEqual(bootstrap._same("", "git@github.com:owner/hello.git"), False)
+
     def test_run(self):
         # with a single job the repositories run in order and without any
         # capture of the output, the failures keep the configuration order
@@ -389,7 +572,6 @@ class BootstrapTest(unittest.TestCase):
         # its header) even with the repositories running at the same time,
         # and the slower failure is still reported first (configuration order)
         def method(name, url, output = None):
-            if output == None: return True
             if name == "broken0": time.sleep(0.2)
             for index in range(3):
                 output.append("%s %d" % (name, index))
@@ -400,18 +582,18 @@ class BootstrapTest(unittest.TestCase):
         for name in ("broken0", "repo0", "repo1", "repo2", "broken1", "repo3"):
             repositories.append((name, "git@github.com:owner/%s.git" % name))
 
-        with mock.patch("builtins.print") as _print:
+        with mock.patch.object(bootstrap, "_probe"),\
+            mock.patch("builtins.print") as _print:
             failures = bootstrap._run(method, repositories, jobs = 4)
 
         lines = [call[0][0] for call in _print.call_args_list]
         headers = [index for index, line in enumerate(lines) if line.startswith("[")]
         self.assertEqual(failures, ["broken0", "broken1"])
-        self.assertEqual(lines[0], "[1/7] warmup")
         self.assertEqual(len(headers), 7)
         self.assertEqual([lines[index].split("]")[0] for index in headers], [
             "[%d/7" % count for count in range(1, 8)
         ])
-        for index in headers[1:]:
+        for index in headers:
             name = lines[index].split(" ")[1]
             self.assertEqual(lines[index + 1:index + 4], ["%s %d" % (name, count) for count in range(3)])
             self.assertEqual(lines[index].endswith(" (failed)"), name.startswith("broken"))
@@ -419,16 +601,21 @@ class BootstrapTest(unittest.TestCase):
     def test_run_hosts(self):
         if mock == None: self.skipTest("Skipping test: mock unavailable")
 
-        # the first repository of each of the hosts runs before all of the
-        # other ones and without capture of the output, so that it is able
-        # to interact with the terminal (eg: confirm an unknown host key)
-        starts = []
+        # each of the hosts is probed once (with its first repository) before
+        # any of the repositories runs, so that an interaction with the terminal
+        # (eg: confirm an unknown host key) happens once, all of the repositories
+        # then run in parallel with their output captured
+        events = []
         lock = threading.Lock()
         def method(name, url, output = None):
-            with lock: starts.append((name, output == None))
+            with lock: events.append(("run", name, output == None))
             return True
+        def probe(url):
+            events.append(("probe", url))
+            return 0
 
-        with mock.patch("builtins.print"):
+        with mock.patch.object(bootstrap, "_probe", side_effect = probe),\
+            mock.patch("builtins.print"):
             failures = bootstrap._run(method, [
                 ("a", "git@github.com:owner/a.git"),
                 ("b", "git@github.com:owner/b.git"),
@@ -438,8 +625,13 @@ class BootstrapTest(unittest.TestCase):
             ], jobs = 2)
 
         self.assertEqual(failures, [])
-        self.assertEqual(starts[:2], [("a", True), ("c", True)])
-        self.assertEqual(sorted(starts[2:]), [("b", False), ("d", False), ("e", False)])
+        self.assertEqual(events[:2], [
+            ("probe", "git@github.com:owner/a.git"),
+            ("probe", "ssh://git@gitlab.example.com:2222/group/c.git")
+        ])
+        self.assertEqual(sorted(events[2:]), [
+            ("run", name, False) for name in ("a", "b", "c", "d", "e")
+        ])
 
     def test_run_concurrency(self):
         if mock == None: self.skipTest("Skipping test: mock unavailable")
@@ -457,11 +649,19 @@ class BootstrapTest(unittest.TestCase):
             return True
 
         repositories = [("repo%d" % index, "git@github.com:owner/repo%d.git" % index) for index in range(12)]
-        with mock.patch("builtins.print"):
+        with mock.patch.object(bootstrap, "_probe"),\
+            mock.patch("builtins.print"):
             failures = bootstrap._run(method, repositories, jobs = 3)
 
         self.assertEqual(failures, [])
         self.assertEqual(state["maximum"], 3)
+
+    def test_probe(self):
+        # probing an existing repository succeeds and probing a missing
+        # one fails without raising, as the operation reports its failure
+        address = _repository(os.path.join(self.path, "remotes", "hello"), { "README.md" : b"hello" })
+        self.assertEqual(bootstrap._probe(address), 0)
+        self.assertNotEqual(bootstrap._probe(_address(os.path.join(self.path, "missing"))), 0)
 
     def test_call(self):
         if mock == None: self.skipTest("Skipping test: mock unavailable")
@@ -491,7 +691,8 @@ class BootstrapTest(unittest.TestCase):
             return True
 
         repositories = [(name, "git@github.com:owner/%s.git" % name) for name in ("a", "broken", "b", "c")]
-        with mock.patch("builtins.print") as _print:
+        with mock.patch.object(bootstrap, "_probe"),\
+            mock.patch("builtins.print") as _print:
             failures = bootstrap._run(method, repositories, jobs = 2)
         lines = [call[0][0] for call in _print.call_args_list]
         self.assertEqual(failures, ["broken"])
@@ -657,6 +858,36 @@ class BootstrapTest(unittest.TestCase):
             output = output
         )
         self.assertEqual(output, [u"\ufffd"])
+
+    def test_execute_prompt(self):
+        # a command that would prompt for credentials (eg: an HTTPS origin
+        # without a working credential helper) fails at once with git saying
+        # that the prompts are disabled, instead of blocking the operation
+        address, _requests = self._serve(status = 401, headers = { "WWW-Authenticate" : "Basic realm=\"git\"" })
+        output = []
+        result = bootstrap.execute(
+            "git -c credential.helper= ls-remote %s/owner/hello.git" % address,
+            output = output
+        )
+        self.assertNotEqual(result, 0)
+        self.assertIn("terminal prompts disabled", "\n".join(output))
+
+    def test_env(self):
+        if mock == None: self.skipTest("Skipping test: mock unavailable")
+
+        # by default git never prompts and never looks for a repository
+        # above the current directory, unless explicitly set otherwise
+        with mock.patch.dict(os.environ):
+            os.environ.pop("GIT_TERMINAL_PROMPT", None)
+            os.environ.pop("GIT_CEILING_DIRECTORIES", None)
+            env = bootstrap._env()
+            self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
+            self.assertEqual(env["GIT_CEILING_DIRECTORIES"], os.getcwd())
+
+        with mock.patch.dict(os.environ, dict(GIT_TERMINAL_PROMPT = "1", GIT_CEILING_DIRECTORIES = "/other")):
+            env = bootstrap._env()
+            self.assertEqual(env["GIT_TERMINAL_PROMPT"], "1")
+            self.assertEqual(env["GIT_CEILING_DIRECTORIES"], "/other")
 
     def test_download(self):
         engine = _engine(os.path.join(self.path, "engine"))
@@ -1294,6 +1525,19 @@ class BootstrapTest(unittest.TestCase):
             self.assertEqual(bootstrap.main(), 130)
         _print.assert_called_once_with("Interrupted")
 
+    def _origin(self, name):
+        return _git_output(name, "config", "--get", "remote.origin.url").strip()
+
+    def _branch(self, name, branch):
+        # creates (and pushes) a branch with a commit in the repository
+        # so that it tracks the same branch of its remote (upstream)
+        _git(name, "checkout", "--quiet", "-b", branch)
+        _commit(name, { "FEATURE.md" : branch.encode("utf-8") })
+        _git(name, "push", "--quiet", "--set-upstream", "origin", branch)
+
+    def _current(self, name):
+        return _git_output(name, "rev-parse", "--abbrev-ref", "HEAD").strip()
+
     def _remotes(self, names):
         # creates a local repository for each of the names, returning
         # the (clone) URL template that is shared by all of them
@@ -1303,7 +1547,7 @@ class BootstrapTest(unittest.TestCase):
             })
         return address.rsplit("/", 1)[0] + "/{name}"
 
-    def _serve(self, status = 200):
+    def _serve(self, status = 200, headers = {}):
         # starts a local HTTP server, that is stopped at the end of the
         # test, that responds with the path of the request and keeps the
         # path and the authentication headers of each of the requests
@@ -1318,6 +1562,7 @@ class BootstrapTest(unittest.TestCase):
                     self.headers.get("Private-Token", None)
                 ))
                 self.send_response(status)
+                for name, value in headers.items(): self.send_header(name, value)
                 self.end_headers()
                 self.wfile.write(self.path.encode("utf-8"))
 
@@ -1472,6 +1717,10 @@ def _git(path, *args):
     devnull = open(os.devnull, "wb")
     try: subprocess.check_call(command + list(args), stdout = devnull)
     finally: devnull.close()
+
+def _git_output(path, *args):
+    process = subprocess.Popen(["git", "-C", path] + list(args), stdout = subprocess.PIPE)
+    return process.communicate()[0].decode("utf-8")
 
 def _commit(path, files):
     for name, contents in files.items():
