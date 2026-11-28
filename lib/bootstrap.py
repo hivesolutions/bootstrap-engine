@@ -88,21 +88,11 @@ URL_REGEX = re.compile(r"^[\w@:/.~+-]+\Z")
 must match, as they are used in shell commands no shell special
 characters (eg: spaces, quotes or semicolons) are allowed """
 
-IDENTITY = dict(
-    GIT_AUTHOR_NAME = "Bootstrap",
-    GIT_AUTHOR_EMAIL = "bootstrap@localhost",
-    GIT_COMMITTER_NAME = "Bootstrap",
-    GIT_COMMITTER_EMAIL = "bootstrap@localhost"
-)
-""" The identity used by git on a machine without one (eg: a new
-one), as older versions of git require it to stash the uncommitted
-changes (and every version to rebase them), never used when git is
-able to determine the identity of the machine """
-
-IDENTIFIED = dict()
-""" If git is able to determine the identity, for each repository (or
-for the current directory), as a repository may have an identity of
-its own, each one verified only once by the first command that runs """
+FALLBACK_EMAIL = "bootstrap@localhost"
+""" The email used by git where no identity is configured (eg: a new
+machine), set as the EMAIL variable that git only uses when no email is
+configured (by the repository, a submodule or the machine), as older
+versions of git require an identity to stash the uncommitted changes """
 
 MIGRATIONS = {
     "bitbucket.org" : "ssh.bitbucket.org"
@@ -290,7 +280,7 @@ def _bootstrap(name, url, output = None):
     # at the first command that fails
     for bootstrap_command in BOOTSTRAP_COMMANDS:
         command = bootstrap_command.format(name = name, url = url)
-        result = execute(command, output = output, path = name)
+        result = execute(command, output = output)
         if not result == 0: return False
 
     return True
@@ -350,7 +340,7 @@ def _pull(name, url, output = None):
     # at the first command that fails
     for update_command in UPDATE_COMMANDS:
         command = update_command.format(name = name, url = url)
-        result = execute(command, output = output, path = name)
+        result = execute(command, output = output)
         if not result == 0: return False
 
     return True
@@ -401,8 +391,19 @@ def _gone(name, output = None):
     # a switch that fails applies the stashed changes back as they were (with
     # the staged changes staged), keeping them in the stash when it fails
     default = _default(name, remote)
+    original = _git(name, "symbolic-ref", "--quiet", "--short", "HEAD")
     result = _git(name, "checkout", "--quiet", "--no-overwrite-ignore", default, code = True)
     if not result == 0:
+        # a checkout may fail after switching (eg: a failing post checkout
+        # hook), in which case the stash is kept and the update goes on
+        current = _git(name, "symbolic-ref", "--quiet", "--short", "HEAD")
+        if not current == original:
+            _report(
+                "Branch '%s' of '%s' is gone from the remote, switched to '%s' with errors (the branch is kept%s)" %\
+                (branch, name, (current or "").strip() or default, stashed and ", the changes are stashed" or ""),
+                output = output
+            )
+            return True
         restored = not stashed or _git(name, "stash", "pop", "--quiet", "--index", code = True) == 0
         _report(
             "Branch '%s' of '%s' is gone from the remote, not switching to '%s' (local files would be overwritten%s)" %\
@@ -440,7 +441,7 @@ def _git(name, *args, **kwargs):
         stdout = subprocess.PIPE,
         stderr = subprocess.PIPE,
         close_fds = not os.name == "nt",
-        env = _env(name)
+        env = _env()
     )
     stdout = process.communicate()[0]
     if code: return process.returncode
@@ -464,7 +465,7 @@ def _fix(name, url, output = None):
     current = current.strip()
     if current == url or not _same(current, url): return True
     command = "git -C %s remote set-url origin %s" % (name, url)
-    return execute(command, output = output, path = name) == 0
+    return execute(command, output = output) == 0
 
 def _same(first, second):
     # two addresses refer to the same repository when both the host and
@@ -673,16 +674,15 @@ def _migrate(url):
     if "://" in url and not url.startswith("ssh://"): return url
     return url.replace(host, target, 1)
 
-def execute(command, verbose = VERBOSE, output = None, path = None):
+def execute(command, verbose = VERBOSE, output = None):
     # in case no output list is provided prints the command string
     # (if verbose) then creates a new subprocess with the shell
     # returning the exit code of the command to the caller,
-    # the output is flushed so that it stays in order, the path
-    # is the one of the repository targeted by the command
+    # the output is flushed so that it stays in order
     if output == None:
         if verbose: print(command)
         sys.stdout.flush()
-        return subprocess.call(command, shell = True, env = _env(path))
+        return subprocess.call(command, shell = True, env = _env())
 
     # otherwise runs the command capturing its (merged) output into
     # the list, so that it is printed at once (parallel execution),
@@ -695,14 +695,14 @@ def execute(command, verbose = VERBOSE, output = None, path = None):
         stderr = subprocess.STDOUT,
         close_fds = not os.name == "nt",
         shell = True,
-        env = _env(path)
+        env = _env()
     )
     data = process.communicate()[0]
     data = data.decode("utf-8", "replace").rstrip()
     if data: output.append(data)
     return process.returncode
 
-def _env(path = None):
+def _env():
     # builds the environment of the commands, in which git never prompts
     # for credentials (eg: a broken credential helper of an HTTPS origin)
     # as such a prompt blocks the operation, unless explicitly enabled, and
@@ -712,34 +712,11 @@ def _env(path = None):
     env.setdefault("GIT_TERMINAL_PROMPT", "0")
     env.setdefault("GIT_CEILING_DIRECTORIES", os.getcwd())
 
-    # uses the fallback identity where git is not able to determine one
-    # (eg: a new machine), so that the uncommitted changes can still be
-    # stashed, resolved in the repository (when provided) as its own
-    # identity must never be overridden, the variables that are set are kept
-    if not _identified(path):
-        for name, value in IDENTITY.items(): env.setdefault(name, value)
+    # sets the fallback email as the EMAIL variable, that git only uses
+    # where no email is configured (eg: a new machine) and that never
+    # overrides the identity of a repository or of one of its submodules
+    env.setdefault("EMAIL", FALLBACK_EMAIL)
     return env
-
-def _identified(path = None):
-    # verifies (once per repository) that git is able to determine the
-    # identity, inside of the repository so that its own configuration
-    # counts, a path that is not a directory (eg: not cloned yet) uses the
-    # current directory and a missing git counts as identified, as no
-    # operation is possible without it anyway
-    path = path and os.path.isdir(path) and path or "."
-    if not path in IDENTIFIED:
-        devnull = open(os.devnull, "wb")
-        try:
-            IDENTIFIED[path] = subprocess.call(
-                ["git", "-C", path, "var", "GIT_COMMITTER_IDENT"],
-                stdout = devnull,
-                stderr = devnull
-            ) == 0
-        except OSError:
-            IDENTIFIED[path] = True
-        finally:
-            devnull.close()
-    return IDENTIFIED[path]
 
 def download(origin = None, verbose = VERBOSE):
     """
