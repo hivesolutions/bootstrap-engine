@@ -88,6 +88,21 @@ URL_REGEX = re.compile(r"^[\w@:/.~+-]+\Z")
 must match, as they are used in shell commands no shell special
 characters (eg: spaces, quotes or semicolons) are allowed """
 
+IDENTITY = dict(
+    GIT_AUTHOR_NAME = "Bootstrap",
+    GIT_AUTHOR_EMAIL = "bootstrap@localhost",
+    GIT_COMMITTER_NAME = "Bootstrap",
+    GIT_COMMITTER_EMAIL = "bootstrap@localhost"
+)
+""" The identity used by git on a machine without one (eg: a new
+one), as older versions of git require it to stash the uncommitted
+changes (and every version to rebase them), never used when git is
+able to determine the identity of the machine """
+
+IDENTIFIED = None
+""" If git is able to determine the identity of the machine, unset
+until verified (only once) by the first command that is run """
+
 ALIASES = {
     "ssh.bitbucket.org" : "bitbucket.org",
     "altssh.bitbucket.org" : "bitbucket.org",
@@ -668,7 +683,32 @@ def _env():
     env = dict(os.environ)
     env.setdefault("GIT_TERMINAL_PROMPT", "0")
     env.setdefault("GIT_CEILING_DIRECTORIES", os.getcwd())
+
+    # uses the fallback identity on a machine where git is not able to
+    # determine one (eg: a new machine), so that the uncommitted changes
+    # can still be stashed, the variables that are set are kept
+    if not _identified():
+        for name, value in IDENTITY.items(): env.setdefault(name, value)
     return env
+
+def _identified():
+    # verifies (only once) that git is able to determine the identity
+    # of the machine (eg: configured globally), a missing git counts as
+    # identified as no operation is possible without it anyway
+    global IDENTIFIED
+    if IDENTIFIED == None:
+        devnull = open(os.devnull, "wb")
+        try:
+            IDENTIFIED = subprocess.call(
+                ["git", "var", "GIT_COMMITTER_IDENT"],
+                stdout = devnull,
+                stderr = devnull
+            ) == 0
+        except OSError:
+            IDENTIFIED = True
+        finally:
+            devnull.close()
+    return IDENTIFIED
 
 def download(origin = None, verbose = VERBOSE):
     """

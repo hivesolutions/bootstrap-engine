@@ -49,6 +49,7 @@ The update fixes the common problems that would otherwise make a repository fail
 * A branch that is gone from the remote (eg: deleted when its pull request was merged) is switched to the default branch of the remote and updated, its uncommitted changes are stashed first (`git stash list`) and the gone branch is kept, a repository with unresolved conflicts is never switched
 * An empty directory is cloned into, while a directory that is not a git repository is reported and no command is run inside of it (git never looks above the current directory)
 * git never prompts for credentials (`GIT_TERMINAL_PROMPT=0`), so a missing credential fails the repository instead of blocking the update
+* A machine where git has no identity (eg: a new one) uses a fallback one (`Bootstrap <bootstrap@localhost>`) so that the changes can still be stashed, as older versions of git require it
 
 ## Configuration
 
