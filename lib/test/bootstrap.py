@@ -1215,6 +1215,54 @@ class BootstrapTest(unittest.TestCase):
             self.assertEqual(env["GIT_TERMINAL_PROMPT"], "1")
             self.assertEqual(env["GIT_CEILING_DIRECTORIES"], "/other")
 
+    def test_env_identity(self):
+        if mock == None: self.skipTest("Skipping test: mock unavailable")
+
+        # without an identity (eg: a new machine) git uses the fallback one,
+        # so that the changes can be stashed, keeping any variable that is
+        # set, while a machine with an identity never uses the fallback one
+        with mock.patch.object(bootstrap, "IDENTIFIED", False),\
+            mock.patch.dict(os.environ, dict(GIT_AUTHOR_NAME = "Someone")):
+            os.environ.pop("GIT_COMMITTER_EMAIL", None)
+            env = bootstrap._env()
+            self.assertEqual(env["GIT_AUTHOR_NAME"], "Someone")
+            self.assertEqual(env["GIT_COMMITTER_EMAIL"], "bootstrap@localhost")
+
+        with mock.patch.object(bootstrap, "IDENTIFIED", True),\
+            mock.patch.dict(os.environ):
+            for name in bootstrap.IDENTITY: os.environ.pop(name, None)
+            env = bootstrap._env()
+            self.assertEqual([name for name in bootstrap.IDENTITY if name in env], [])
+
+    def test_identified(self):
+        if mock == None: self.skipTest("Skipping test: mock unavailable")
+
+        # a machine without any identity (no configuration and no automatic
+        # detection) is not identified, the variables of git identify it
+        home = os.path.join(self.path, "home")
+        _write(os.path.join(home, ".gitconfig"), b"[user]\n\tuseConfigOnly = true\n")
+        environ = dict(HOME = home, GIT_CONFIG_NOSYSTEM = "1", XDG_CONFIG_HOME = home)
+        with mock.patch.dict(os.environ, environ):
+            for name in list(bootstrap.IDENTITY.keys()) + ["EMAIL", "GIT_CONFIG_GLOBAL"]:
+                os.environ.pop(name, None)
+            with mock.patch.object(bootstrap, "IDENTIFIED", None):
+                self.assertEqual(bootstrap._identified(), False)
+                self.assertEqual(bootstrap.IDENTIFIED, False)
+            with mock.patch.object(bootstrap, "IDENTIFIED", None):
+                os.environ.update(bootstrap.IDENTITY)
+                self.assertEqual(bootstrap._identified(), True)
+
+        # the result is verified only once (and then reused)
+        with mock.patch.object(bootstrap, "IDENTIFIED", True),\
+            mock.patch.object(bootstrap.subprocess, "call") as call:
+            self.assertEqual(bootstrap._identified(), True)
+        call.assert_not_called()
+
+        # a machine without git counts as identified
+        with mock.patch.object(bootstrap, "IDENTIFIED", None),\
+            mock.patch.object(bootstrap.subprocess, "call", side_effect = OSError("git")):
+            self.assertEqual(bootstrap._identified(), True)
+
     def test_download(self):
         engine = _engine(os.path.join(self.path, "engine"))
         origin = _repository(os.path.join(self.path, "config"), {
