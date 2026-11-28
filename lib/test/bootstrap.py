@@ -714,8 +714,10 @@ class BootstrapTest(unittest.TestCase):
     def test_update_submodule_conflict(self):
         if mock == None: self.skipTest("Skipping test: mock unavailable")
 
-        # changes of a submodule that conflict with its update (left with
-        # conflicts by the autostash of git) fail the update of the repository
+        # changes of a submodule that conflict with its update fail the update
+        # of the repository, either as conflicts left by the autostash of git
+        # (git 2.27 or newer) or as a refused pull, as older versions of git
+        # have no autostash of merges, leaving the changes as they were
         url = self._remotes(["hello", "lib"])
         remote = os.path.join(self.path, "remotes", "hello")
         library = os.path.join(self.path, "remotes", "lib")
@@ -731,7 +733,10 @@ class BootstrapTest(unittest.TestCase):
             result = bootstrap._update("hello", url.replace("{name}", "hello"), output = output)
 
         self.assertEqual(result, False, "\n".join(output))
-        self.assertIn("The changes of the submodules of 'hello' conflict with the update (lib/README.md)", output)
+        if _git_version() >= (2, 27):
+            self.assertIn("The changes of the submodules of 'hello' conflict with the update (lib/README.md)", output)
+        else:
+            self.assertEqual(_read(os.path.join("hello", "lib", "README.md")), b"local work")
 
     def test_update_autostash(self):
         # uncommitted changes never block the update (eg: a pull with rebase),
@@ -2408,6 +2413,13 @@ def _git(path, *args):
 def _git_output(path, *args):
     process = subprocess.Popen(["git", "-C", path] + list(args), stdout = subprocess.PIPE)
     return process.communicate()[0].decode("utf-8")
+
+def _git_version():
+    # returns the version of git as a tuple of numbers (eg: (2, 20, 1)),
+    # for the tests that depend on features of newer versions of git
+    output = subprocess.check_output(["git", "--version"]).decode("utf-8")
+    numbers = output.split()[2].split(".")
+    return tuple(int(number) for number in numbers if number.isdigit())
 
 def _git_code(path, *args):
     command = [
