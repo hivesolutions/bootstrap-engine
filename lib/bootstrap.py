@@ -323,6 +323,15 @@ def _update(name, url, output = None):
         )
         return False
 
+    # a repository with an operation in progress (eg: a merge awaiting its
+    # commit) is never touched, as stashing it would discard its state
+    if _busy(name):
+        _report(
+            "Operation in progress in '%s' (eg: a merge or a rebase), not updating it" % name,
+            output = output
+        )
+        return False
+
     # fixes the origin of the repository (eg: cloned using HTTPS) so
     # that the update uses the access of the configuration (SSH)
     if not _fix(name, url, output = output): return False
@@ -365,7 +374,46 @@ def _pull(name, url, output = None):
             output = output
         )
         return False
+
+    # the autostash of the submodules may leave conflicts in them while the
+    # pull still succeeds, so the submodules are verified for unmerged files
+    conflicts = result and _conflicts(name)
+    if conflicts:
+        _report(
+            "The changes of the submodules of '%s' conflict with the update (%s)" %\
+            (name, ", ".join(conflicts)),
+            output = output
+        )
+        return False
     return result
+
+def _busy(name):
+    # verifies if the repository has an operation in progress, a merge, a
+    # cherry pick or a revert (awaiting their commit) or a rebase, as their
+    # state lives outside of the changes (eg: MERGE_HEAD) and is lost
+    for reference in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"):
+        if _git(name, "rev-parse", "--quiet", "--verify", reference): return True
+    for directory in ("rebase-merge", "rebase-apply"):
+        path = _git(name, "rev-parse", "--git-path", directory)
+        if path and os.path.exists(os.path.join(name, path.strip())): return True
+    return False
+
+def _conflicts(name):
+    # returns the unmerged files of the submodules of the repository (with
+    # the path of the submodule), for a repository without submodules there
+    # is nothing to verify (and no command is run)
+    if not os.path.exists(os.path.join(name, ".gitmodules")): return []
+    result = _git(
+        name, "submodule", "foreach", "--recursive", "git diff --name-only --diff-filter=U"
+    )
+
+    # parses the output of the submodules, each one introduced by the
+    # line with its path (eg: Entering 'lib'), into the unmerged files
+    conflicts, path = [], ""
+    for line in (result or "").splitlines():
+        if line.startswith("Entering '") and line.endswith("'"): path = line[10:-1]
+        elif line.strip(): conflicts.append(path + "/" + line.strip())
+    return conflicts
 
 def _stash(name, message):
     # stashes the uncommitted changes (to tracked files) of the repository,

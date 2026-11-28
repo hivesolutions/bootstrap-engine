@@ -487,8 +487,8 @@ class BootstrapTest(unittest.TestCase):
         self.assertIn("+work in progress", _git_output("hello", "stash", "show", "-p", "stash@{0}"))
 
     def test_update_gone_conflict(self):
-        # a repository with unresolved conflicts (that can not be stashed) is
-        # never switched, as only the user is able to resolve them
+        # a repository with unresolved conflicts (a merge in progress) is never
+        # switched nor stashed, as only the user is able to resolve them
         url = self._remotes(["hello"])
         remote = os.path.join(self.path, "remotes", "hello")
         bootstrap.update(dict(services = dict(local = dict(url = url, repositories = ["hello"]))))
@@ -502,10 +502,8 @@ class BootstrapTest(unittest.TestCase):
         output = []
         result = bootstrap._update("hello", url.replace("{name}", "hello"), output = output)
         self.assertEqual(result, False)
-        self.assertIn(
-            "Branch 'feat/merged' of 'hello' is gone from the remote, not switching (unable to stash the changes)",
-            output
-        )
+        self.assertIn("Operation in progress in 'hello' (eg: a merge or a rebase), not updating it", output)
+        self.assertEqual(_git_output("hello", "stash", "list").strip(), "")
         self.assertEqual(self._current("hello"), "feat/merged")
         self.assertIn("<<<<<<<", _read(os.path.join("hello", "FEATURE.md")).decode("utf-8"))
 
@@ -664,6 +662,77 @@ class BootstrapTest(unittest.TestCase):
         self.assertEqual(_read(os.path.join("hello", "CHANGES.md")), b"changes")
         self.assertIn("bootstrap: changes of feat/merged", _git_output("hello", "stash", "list"))
 
+    def test_update_merge(self):
+        # a merge awaiting its commit (conflicts resolved and staged) is left
+        # untouched, as stashing it would drop its state (MERGE_HEAD) and the
+        # next commit would no longer complete the merge
+        url = self._remotes(["hello"])
+        bootstrap.update(dict(services = dict(local = dict(url = url, repositories = ["hello"]))))
+        _git("hello", "checkout", "--quiet", "-b", "other")
+        _commit("hello", { "README.md" : b"other" })
+        _git("hello", "checkout", "--quiet", "master")
+        _commit("hello", { "README.md" : b"master" })
+        self.assertNotEqual(_git_code("hello", "merge", "--quiet", "other"), 0)
+        _write(os.path.join("hello", "README.md"), b"resolved")
+        _git("hello", "add", "README.md")
+
+        output = []
+        result = bootstrap._update("hello", url.replace("{name}", "hello"), output = output)
+        self.assertEqual(result, False)
+        self.assertIn("Operation in progress in 'hello' (eg: a merge or a rebase), not updating it", output)
+        self.assertEqual(_git_code("hello", "rev-parse", "--quiet", "--verify", "MERGE_HEAD"), 0)
+        self.assertEqual(_git_output("hello", "show", ":README.md"), "resolved")
+        self.assertEqual(_git_output("hello", "stash", "list").strip(), "")
+
+    def test_update_unmerged(self):
+        # unmerged files without an operation in progress (eg: left by a stash
+        # that failed to apply) can not be stashed, so the repository is not
+        # updated nor switched (even on a gone branch) and its state is kept
+        url = self._remotes(["hello"])
+        remote = os.path.join(self.path, "remotes", "hello")
+        bootstrap.update(dict(services = dict(local = dict(url = url, repositories = ["hello"]))))
+        self._branch("hello", "feat/merged")
+        _git(remote, "branch", "-D", "feat/merged")
+        _write(os.path.join("hello", "README.md"), b"stashed work")
+        _git("hello", "stash", "push", "--quiet")
+        _commit("hello", { "README.md" : b"committed work" })
+        self.assertNotEqual(_git_code("hello", "stash", "pop", "--quiet"), 0)
+        self.assertEqual(bootstrap._busy("hello"), False)
+
+        output = []
+        result = bootstrap._update("hello", url.replace("{name}", "hello"), output = output)
+        self.assertEqual(result, False)
+        self.assertIn("Unable to stash the changes of 'hello' (eg: unresolved conflicts)", output)
+        self.assertIn(
+            "Branch 'feat/merged' of 'hello' is gone from the remote, not switching (unable to stash the changes)",
+            output
+        )
+        self.assertEqual(self._current("hello"), "feat/merged")
+        self.assertIn("<<<<<<<", _read(os.path.join("hello", "README.md")).decode("utf-8"))
+        self.assertEqual(len(_git_output("hello", "stash", "list").strip().splitlines()), 1)
+
+    def test_update_submodule_conflict(self):
+        if mock == None: self.skipTest("Skipping test: mock unavailable")
+
+        # changes of a submodule that conflict with its update (left with
+        # conflicts by the autostash of git) fail the update of the repository
+        url = self._remotes(["hello", "lib"])
+        remote = os.path.join(self.path, "remotes", "hello")
+        library = os.path.join(self.path, "remotes", "lib")
+        _git(remote, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", url.replace("{name}", "lib"), "lib")
+        _commit(remote, { "SUBMODULE.md" : b"lib" })
+        with mock.patch.dict(os.environ, dict(GIT_ALLOW_PROTOCOL = "file")):
+            bootstrap.update(dict(services = dict(local = dict(url = url, repositories = ["hello"]))))
+            _git(os.path.join("hello", "lib"), "config", "pull.rebase", "false")
+            _write(os.path.join("hello", "lib", "README.md"), b"local work")
+            _commit(library, { "README.md" : b"remote work" })
+
+            output = []
+            result = bootstrap._update("hello", url.replace("{name}", "hello"), output = output)
+
+        self.assertEqual(result, False, "\n".join(output))
+        self.assertIn("The changes of the submodules of 'hello' conflict with the update (lib/README.md)", output)
+
     def test_update_autostash(self):
         # uncommitted changes never block the update (eg: a pull with rebase),
         # they are stashed during the pull and applied back afterwards
@@ -703,6 +772,32 @@ class BootstrapTest(unittest.TestCase):
             self.assertEqual(_read(os.path.join("hello", "README.md")), b"working version")
             self.assertEqual(_git_output("hello", "stash", "list").strip(), "")
             _git("hello", "reset", "--quiet", "--hard")
+
+    def test_busy(self):
+        # a clean repository is not busy, while a merge awaiting its commit
+        # and a rebase stopped by a conflict both are
+        url = self._remotes(["hello"])
+        bootstrap.update(dict(services = dict(local = dict(url = url, repositories = ["hello"]))))
+        self.assertEqual(bootstrap._busy("hello"), False)
+
+        _git("hello", "checkout", "--quiet", "-b", "other")
+        _commit("hello", { "README.md" : b"other" })
+        _git("hello", "checkout", "--quiet", "master")
+        _commit("hello", { "README.md" : b"master" })
+        self.assertNotEqual(_git_code("hello", "merge", "--quiet", "other"), 0)
+        self.assertEqual(bootstrap._busy("hello"), True)
+
+        _git("hello", "merge", "--abort")
+        self.assertEqual(bootstrap._busy("hello"), False)
+        self.assertNotEqual(_git_code("hello", "rebase", "--quiet", "other"), 0)
+        self.assertEqual(bootstrap._busy("hello"), True)
+
+    def test_conflicts(self):
+        # a repository without submodules has no conflicts (and no command
+        # is run), the ones of the submodules are reported with their path
+        url = self._remotes(["hello"])
+        bootstrap.update(dict(services = dict(local = dict(url = url, repositories = ["hello"]))))
+        self.assertEqual(bootstrap._conflicts("hello"), [])
 
     def test_stash(self):
         # a stash is only reported as created when it really is, a clean (or
